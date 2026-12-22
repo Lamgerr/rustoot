@@ -191,6 +191,21 @@ impl OnceString {
 // state=2 and only read afterwards.
 unsafe impl Sync for OnceString {}
 
+
+fn shim_debug() -> bool {
+    static V: OnceString = OnceString::new();
+    V.get_or_init(|| env_get("RUSTOOT_SHIM_DEBUG").unwrap_or_default()) == "1"
+}
+
+fn dbg(msg: &str) {
+    if shim_debug() {
+        let full = format!("[shim] {msg}\n");
+        unsafe {
+            libc::write(2, full.as_ptr() as *const c_void, full.len());
+        }
+    }
+}
+
 fn rootfs() -> &'static str {
     static V: OnceString = OnceString::new();
     V.get_or_init(|| env_get("RUSTOOT_ROOTFS").unwrap_or_default())
@@ -514,14 +529,20 @@ type OpenAtReal = unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_in
 #[no_mangle]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: ModeT) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
+    dbg(&format!("open entry path={p} flags={flags:#x}"));
     let h0 = translated(&p, libc::AT_FDCWD);
+    dbg(&format!("open translated -> {}", h0.to_string_lossy()));
     let h = if flags & libc::O_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
+    dbg(&format!("open resolved -> {}", h.to_string_lossy()));
     let real = real_fn!("open", OpenReal);
+    dbg("open real_symbol done");
     if real.is_null() {
         set_errno(libc::ENOSYS);
         return -1;
     }
-    (*real)(h.as_ptr(), flags, mode)
+    let r = (*real)(h.as_ptr(), flags, mode);
+    dbg(&format!("open real -> {r} errno={}", last_errno()));
+    r
 }
 
 #[no_mangle]
@@ -532,6 +553,7 @@ pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mode: ModeT) 
 #[no_mangle]
 pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: ModeT) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
+    dbg(&format!("openat entry dirfd={dirfd} path={p} flags={flags:#x}"));
     let h0 = translated(&p, dirfd);
     let h = if flags & libc::O_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
     let real = real_fn!("openat", OpenAtReal);
