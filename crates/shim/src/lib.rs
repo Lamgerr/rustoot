@@ -506,13 +506,15 @@ fn real_readlink_str(link: &str) -> Option<String> {
     // export) and any RTLD_NEXT resolution surprises in the guest ld.so.
     dbg(&format!("real_readlink_str call {link}"));
     let cpath = CString::new(link).ok()?;
+    dbg("real_readlink_str cpath ok");
     let mut buf = vec![0u8; 4096];
+    dbg(&format!("real_readlink_str buf ok {:p}", buf.as_ptr()));
     let n = unsafe {
-        libc::syscall(
-            libc::SYS_readlinkat as libc::c_long,
-            libc::AT_FDCWD,
-            cpath.as_ptr(),
-            buf.as_mut_ptr() as *mut c_char,
+        raw_syscall4(
+            libc::SYS_readlinkat as i64,
+            libc::AT_FDCWD as usize,
+            cpath.as_ptr() as usize,
+            buf.as_mut_ptr() as usize,
             buf.len(),
         )
     };
@@ -530,14 +532,51 @@ fn raw_openat(path: &str, flags: c_int) -> c_int {
         Err(_) => return -1,
     };
     unsafe {
-        libc::syscall(
-            libc::SYS_openat as libc::c_long,
-            libc::AT_FDCWD,
-            cpath.as_ptr(),
-            flags,
+        raw_syscall4(
+            libc::SYS_openat as i64,
+            libc::AT_FDCWD as usize,
+            cpath.as_ptr() as usize,
+            flags as usize,
             0o644,
         )
     } as c_int
+}
+
+/// Direct `svc` syscall helpers: bypass PLT lazy binding and guest
+/// ld.so resolver quirks entirely for shim-internal operations.
+#[cfg(target_arch = "aarch64")]
+unsafe fn raw_syscall4(nr: i64, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "svc 0",
+        inlateout("x0") a1 => ret,
+        in("x1") a2,
+        in("x2") a3,
+        in("x3") a4,
+        in("x8") nr,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn raw_syscall4(nr: i64, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+unsafe fn raw_syscall4(nr: i64, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    libc::syscall(nr as libc::c_long, a1, a2, a3, a4) as isize
 }
 
 /// Raw-syscall faccessat for internal shim use (PATH resolution).
@@ -547,11 +586,11 @@ fn raw_access(path: &str, mode: c_int) -> bool {
         Err(_) => return false,
     };
     unsafe {
-        libc::syscall(
-            libc::SYS_faccessat as libc::c_long,
-            libc::AT_FDCWD,
-            cpath.as_ptr(),
-            mode,
+        raw_syscall4(
+            libc::SYS_faccessat as i64,
+            libc::AT_FDCWD as usize,
+            cpath.as_ptr() as usize,
+            mode as usize,
             0,
         )
     } == 0
