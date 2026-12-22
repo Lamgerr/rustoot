@@ -705,7 +705,7 @@ unsafe fn read_head(host_path: &str, n: usize) -> Option<Vec<u8>> {
 }
 
 /// If `host` is a script, return (interpreter guest path, optional arg).
-fn script_interp(host: &str) -> Option<(String, Option<String>)> {
+unsafe fn script_interp(host: &str) -> Option<(String, Option<String>)> {
     let head = read_head(host, 256)?;
     if !head.starts_with(b"#!") {
         return None;
