@@ -102,7 +102,7 @@ pub fn resolve_guest_program(
     let path_env = guest_path_env.unwrap_or(GUEST_PATH_DEFAULT);
     for dir in path_env.split(':').filter(|d| !d.is_empty()) {
         let cand = format!("{}/{prog}", dir.trim_end_matches('/'));
-        let host = host_join(rootfs, &cand);
+        let host = resolve_in_rootfs(rootfs, &cand);
         if is_executable(&host) {
             return Ok(normalize(&cand));
         }
@@ -111,6 +111,40 @@ pub fn resolve_guest_program(
         "loader: program '{prog}' not found in guest PATH ({path_env}) under {}",
         rootfs.display()
     )
+}
+
+/// Follow a symlink chain *inside* the rootfs: a guest symlink with an
+/// absolute target (/bin/echo -> /bin/busybox) must resolve to
+/// <rootfs>/bin/busybox on the host, never to the host's /bin/busybox.
+/// Returns the final host path (which may not exist if the chain dangles).
+pub fn resolve_in_rootfs(rootfs: &Path, guest_abs: &str) -> PathBuf {
+    let mut cur_guest = normalize(guest_abs);
+    for _ in 0..40 {
+        let host = host_join(rootfs, &cur_guest);
+        let md = match std::fs::symlink_metadata(&host) {
+            Ok(m) => m,
+            Err(_) => return host,
+        };
+        if !md.file_type().is_symlink() {
+            return host;
+        }
+        let target = match std::fs::read_link(&host) {
+            Ok(t) => t,
+            Err(_) => return host,
+        };
+        let ts = target.to_string_lossy().to_string();
+        let next = if ts.starts_with('/') {
+            normalize(&ts)
+        } else {
+            let parent = cur_guest.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            normalize(&format!("{parent}/{ts}"))
+        };
+        if next == cur_guest {
+            return host;
+        }
+        cur_guest = next;
+    }
+    host_join(rootfs, &cur_guest)
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -139,6 +173,60 @@ fn normalize(p: &str) -> String {
     }
 }
 
+/// Follow symlink chains in a host path, re-anchoring absolute targets
+/// that point inside the guest into the rootfs on the host.
+pub fn resolve_host_chain(rootfs: &Path, host: &Path) -> PathBuf {
+    let root_s = rootfs.display().to_string();
+    let mut cur = host.to_path_buf();
+    for _ in 0..40 {
+        let md = match std::fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(_) => return cur,
+        };
+        if !md.file_type().is_symlink() {
+            return cur;
+        }
+        let target = match std::fs::read_link(&cur) {
+            Ok(t) => t,
+            Err(_) => return cur,
+        };
+        let ts = target.to_string_lossy().to_string();
+        let next = if ts.starts_with('/') {
+            if ts == root_s || ts.starts_with(&format!("{root_s}/")) {
+                PathBuf::from(ts)
+            } else {
+                rootfs.join(ts.trim_start_matches('/'))
+            }
+        } else {
+            let parent = cur.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            parent.join(&target)
+        };
+        // Lexically collapse .. and . in the joined path.
+        let next = normalize_host(&next);
+        if next == cur {
+            return cur;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn normalize_host(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::RootDir => out.push("/"),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(s) => out.push(s),
+            std::path::Component::Prefix(pr) => out.push(pr.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Build the exec plan for `argv` (argv[0] is the program) in `rootfs`.
 pub fn plan(rootfs: &Path, argv: &[String], guest_cwd: &str) -> Result<ExecPlan> {
     if argv.is_empty() {
@@ -149,7 +237,7 @@ pub fn plan(rootfs: &Path, argv: &[String], guest_cwd: &str) -> Result<ExecPlan>
 }
 
 fn plan_guest(rootfs: &Path, guest_prog: &str, argv: &[String]) -> Result<ExecPlan> {
-    let host_prog = host_join(rootfs, guest_prog);
+    let host_prog = resolve_in_rootfs(rootfs, guest_prog);
     if !host_prog.is_file() && !host_prog.exists() {
         anyhow::bail!(
             "loader: guest program {guest_prog} not found under {}",
@@ -196,7 +284,7 @@ fn plan_guest(rootfs: &Path, guest_prog: &str, argv: &[String]) -> Result<ExecPl
         }
         Some(interp_guest) => {
             let interp_guest = interp_guest.to_string();
-            let interp_host = host_join(rootfs, &interp_guest);
+            let interp_host = resolve_in_rootfs(rootfs, &interp_guest);
             if !interp_host.exists() {
                 anyhow::bail!(
                     "loader: interpreter {interp_guest} not found in rootfs \
@@ -289,7 +377,7 @@ fn resolve_libraries(
 
     for lib in needed {
         if lib.contains('/') {
-            let h = host_join(rootfs, lib);
+            let h = resolve_in_rootfs(rootfs, lib);
             if h.exists() {
                 resolved.push(h);
             } else {
@@ -300,7 +388,12 @@ fn resolve_libraries(
         let mut found: Option<PathBuf> = None;
         for d in &dirs_host {
             let cand = d.join(lib);
-            if cand.exists() {
+            // Resolve within-rootfs symlink chains (absolute targets
+            // must stay inside the rootfs on the host).
+            let guest_cand = format!("/{lib}");
+            let _ = guest_cand;
+            let resolved_cand = resolve_host_chain(rootfs, &cand);
+            if resolved_cand.exists() {
                 found = Some(cand);
                 break;
             }
@@ -342,7 +435,7 @@ fn plan_script(
             (interp_tok.clone(), opt_arg.clone())
         };
     let interp_guest = normalize(&interp_guest_raw);
-    let interp_host = host_join(rootfs, &interp_guest);
+    let interp_host = resolve_in_rootfs(rootfs, &interp_guest);
     if !interp_host.exists() {
         anyhow::bail!(
             "loader: script {guest_prog} interpreter {interp_guest} not found under {} (not an ELF interpreter: {})",

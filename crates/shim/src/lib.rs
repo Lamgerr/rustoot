@@ -284,6 +284,59 @@ fn to_host(guest_abs_path: &str) -> String {
     format!("{root}{guest_abs_path}")
 }
 
+
+/// Follow a symlink chain on the host, re-anchoring absolute targets
+/// into the rootfs. Guest-absolute symlinks (usrmerge, busybox
+/// applets) would otherwise resolve against the HOST filesystem when
+/// the kernel follows them. Uses the real readlink (via dlsym) -
+/// a non-symlink simply returns None here and ends the loop.
+fn resolve_final_host(host: &str) -> String {
+    let root = rootfs();
+    let mut cur = host.to_string();
+    for _ in 0..40 {
+        let target = match real_readlink_str(&cur) {
+            Some(t) => t,
+            None => break,
+        };
+        let next = if target.starts_with('/') {
+            if !root.is_empty() && (target == root || target.starts_with(&format!("{root}/"))) {
+                target
+            } else if root.is_empty() {
+                target
+            } else {
+                format!("{root}{target}")
+            }
+        } else {
+            let parent = cur.rsplit_once('/').map(|(pre, _)| pre).unwrap_or("");
+            normalize_host_lexical(&format!("{parent}/{target}"))
+        };
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn normalize_host_lexical(p: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+fn resolve_cstring(c: &CString) -> CString {
+    let s = c.to_string_lossy().into_owned();
+    CString::new(resolve_final_host(&s)).unwrap_or_else(|_| c.clone())
+}
+
 fn guestify(host_path: &str) -> String {
     let root = rootfs();
     if !root.is_empty() {
@@ -422,7 +475,8 @@ type OpenAtReal = unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_in
 #[no_mangle]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: ModeT) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
-    let h = translated(&p, libc::AT_FDCWD);
+    let h0 = translated(&p, libc::AT_FDCWD);
+    let h = if flags & libc::O_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
     let real = real_fn!("open", OpenReal);
     if real.is_null() {
         set_errno(libc::ENOSYS);
@@ -439,7 +493,8 @@ pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mode: ModeT) 
 #[no_mangle]
 pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: ModeT) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
-    let h = translated(&p, dirfd);
+    let h0 = translated(&p, dirfd);
+    let h = if flags & libc::O_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
     let real = real_fn!("openat", OpenAtReal);
     if real.is_null() {
         set_errno(libc::ENOSYS);
@@ -463,7 +518,8 @@ type FopenReal = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_vo
 #[no_mangle]
 pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut c_void {
     let Some(p) = cstr(path) else { return core::ptr::null_mut() };
-    let h = translated(&p, libc::AT_FDCWD);
+    let h0 = translated(&p, libc::AT_FDCWD);
+    let h = resolve_cstring(&h0);
     let real = real_fn!("fopen", FopenReal);
     if real.is_null() {
         set_errno(libc::ENOSYS);
@@ -487,7 +543,8 @@ type AccessReal = unsafe extern "C" fn(*const c_char, c_int) -> c_int;
 #[no_mangle]
 pub unsafe extern "C" fn stat(path: *const c_char, buf: *mut c_void) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
-    let h = translated(&p, libc::AT_FDCWD);
+    let h0 = translated(&p, libc::AT_FDCWD);
+    let h = resolve_cstring(&h0);
     let real = real_fn!("stat", StatReal);
     if real.is_null() { set_errno(libc::ENOSYS); return -1; }
     (*real)(h.as_ptr(), buf)
@@ -517,7 +574,8 @@ pub unsafe extern "C" fn lstat64(path: *mut c_void, buf: *mut c_void) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
-    let h = translated(&p, libc::AT_FDCWD);
+    let h0 = translated(&p, libc::AT_FDCWD);
+    let h = resolve_cstring(&h0);
     let real = real_fn!("access", AccessReal);
     if real.is_null() {
         set_errno(libc::ENOSYS);
@@ -531,7 +589,8 @@ type FaccReal = unsafe extern "C" fn(c_int, *const c_char, c_int, c_int) -> c_in
 #[no_mangle]
 pub unsafe extern "C" fn faccessat(dirfd: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
-    let h = translated(&p, dirfd);
+    let h0 = translated(&p, dirfd);
+    let h = if flags & libc::AT_SYMLINK_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
     let real = real_fn!("faccessat", FaccReal);
     if real.is_null() {
         set_errno(libc::ENOSYS);
@@ -545,7 +604,8 @@ type FstatAtReal = unsafe extern "C" fn(c_int, *const c_char, *mut c_void, c_int
 #[no_mangle]
 pub unsafe extern "C" fn fstatat(dirfd: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
-    let h = translated(&p, dirfd);
+    let h0 = translated(&p, dirfd);
+    let h = if flags & libc::AT_SYMLINK_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
     let real = real_fn!("fstatat", FstatAtReal);
     if real.is_null() {
         set_errno(libc::ENOSYS);
@@ -564,7 +624,8 @@ type StatxReal = unsafe extern "C" fn(c_int, *const c_char, c_int, c_ulong, *mut
 #[no_mangle]
 pub unsafe extern "C" fn statx(dirfd: c_int, path: *const c_char, flags: c_int, mask: c_ulong, buf: *mut c_void) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
-    let h = translated(&p, dirfd);
+    let h0 = translated(&p, dirfd);
+    let h = if flags & libc::AT_SYMLINK_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
     let real = real_fn!("statx", StatxReal);
     if real.is_null() {
         set_errno(libc::ENOSYS);
@@ -868,7 +929,7 @@ unsafe fn execve_translated(
 ) -> c_int {
     let root = rootfs().to_string();
     let guest_abs_path = guest_abs(guest_path, libc::AT_FDCWD);
-    let host_path = to_host(&guest_abs_path);
+    let host_path = resolve_final_host(&to_host(&guest_abs_path));
 
     // Build owned copies of argv/envp (caller pointers may be anywhere).
     let mut argv_owned: Vec<CString> = Vec::new();
@@ -951,7 +1012,7 @@ unsafe fn execve_translated(
         }
         let argv_ptrs: Vec<*const c_char> = new_argv.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
         let env_ptrs: Vec<*const c_char> = env_owned.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
-        return (*real)(CString::new(interp_bin.2).unwrap().as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+        return (*real)(CString::new(resolve_final_host(&interp_bin.2)).unwrap().as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
     }
 
     // Regular binary: exec the host path. argv/envp owned copies keep
