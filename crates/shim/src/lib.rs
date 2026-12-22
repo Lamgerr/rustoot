@@ -686,14 +686,23 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: ModeT) ->
     dbg(&format!("open translated -> {}", h0.to_string_lossy()));
     let h = if flags & libc::O_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
     dbg(&format!("open resolved -> {}", h.to_string_lossy()));
-    let real = real_fn!("open", OpenReal);
-    dbg("open real_symbol done");
-    if real.is_null() {
-        set_errno(libc::ENOSYS);
+    // Raw syscall: calling the guest libc's open through a dlsym'd
+    // pointer proved fatal under musl preloads (SIGBUS in the callee);
+    // the kernel syscall is the ground truth both libcs wrap anyway.
+    let r = raw_syscall4(
+        libc::SYS_openat as i64,
+        libc::AT_FDCWD as usize,
+        h.as_ptr() as usize,
+        flags as usize,
+        mode as usize,
+    ) as c_int;
+    if r < 0 {
+        // raw_syscall4 returns -errno on aarch64/x86_64 Linux.
+        set_errno(-r);
+        dbg(&format!("open raw -> {r}"));
         return -1;
     }
-    let r = (*real)(h.as_ptr(), flags, mode);
-    dbg(&format!("open real -> {r}"));
+    dbg(&format!("open raw -> {r}"));
     r
 }
 
@@ -708,12 +717,19 @@ pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int,
     dbg(&format!("openat entry dirfd={dirfd} path={p} flags={flags:#x}"));
     let h0 = translated(&p, dirfd);
     let h = if flags & libc::O_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
-    let real = real_fn!("openat", OpenAtReal);
-    if real.is_null() {
-        set_errno(libc::ENOSYS);
+    let _ = dirfd;
+    let r = raw_syscall4(
+        libc::SYS_openat as i64,
+        libc::AT_FDCWD as usize,
+        h.as_ptr() as usize,
+        flags as usize,
+        mode as usize,
+    ) as c_int;
+    if r < 0 {
+        set_errno(-r);
         return -1;
     }
-    (*real)(dirfd, h.as_ptr(), flags, mode)
+    r
 }
 
 #[no_mangle]
