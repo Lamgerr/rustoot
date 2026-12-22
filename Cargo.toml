@@ -1,0 +1,40 @@
+[package]
+name = "rustoot"
+version = "0.2.0"
+edition = "2021"
+description = "Hybrid-kernel rootless Linux environment engine for Android (Termux): openat2 path jail, seccomp-bpf hardening, namespace engine where permitted, proot fallback on stock kernels"
+license = "MIT"
+readme = "README.md"
+rust-version = "1.85"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive", "wrap_help"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+goblin = "0.9"
+hex = "0.4"
+libc = "0.2"
+log = "0.4"
+env_logger = "0.11"
+memmap2 = "0.9"
+nix = { version = "0.29", default-features = false, features = ["fs", "mount", "process", "sched", "signal", "socket", "user"] }
+seccompiler = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "process", "signal", "io-util", "time", "sync", "fs"] }
+toml = "0.8"
+ureq = { version = "2", features = ["rustls", "charset"] }
+xz2 = { version = "0.1", features = ["static"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+debug = true

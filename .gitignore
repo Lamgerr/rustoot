@@ -1,0 +1,8 @@
+/target
+*.tar.gz
+*.tar.xz
+*.tgz
+/distro-cache/
+.env
+*.log
+.DS_Store
