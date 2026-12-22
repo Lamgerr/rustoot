@@ -358,6 +358,7 @@ async fn cmd_run(paths: &Paths, cfg: &Config, a: cli::RunArgs) -> Result<i32> {
     for b in &a.binds {
         binds.push(engine_proot::parse_bind(b)?);
     }
+    let seccomp_explicit = a.seccomp.is_some();
     let seccomp = match &a.seccomp {
         Some(s) => SeccompProfileName::parse(s)?,
         None => cfg.seccomp_profile.clone(),
@@ -374,6 +375,7 @@ async fn cmd_run(paths: &Paths, cfg: &Config, a: cli::RunArgs) -> Result<i32> {
         extra_env,
         binds,
         seccomp,
+        seccomp_explicit,
         want_netns: a.netns,
         no_overlay: a.no_overlay,
         user,

@@ -1,0 +1,117 @@
+//! Binary-level smoke test: install a synthetic rootfs from a local
+//! archive and exercise list/info/path/snapshot/remove through the real
+//! CLI. Guest *execution* is intentionally not tested here (it needs
+//! proot/namespaces, which CI runners may not permit); unit tests cover
+//! the engine argument builders.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn rustoot() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_rustoot"))
+}
+
+fn run(cmd: &mut Command) -> Output {
+    cmd.output().expect("spawning rustoot")
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn make_rootfs_archive(base: &Path) -> PathBuf {
+    let src = base.join("src");
+    std::fs::create_dir_all(src.join("bin")).unwrap();
+    std::fs::create_dir_all(src.join("etc")).unwrap();
+    std::fs::write(src.join("bin/hello"), "#!/bin/sh\necho hello\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(src.join("bin/hello"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    std::fs::write(src.join("etc/motd"), "smoke rootfs\n").unwrap();
+    std::os::unix::fs::symlink("/bin/hello", src.join("bin/link")).ok();
+
+    let archive = base.join("rootfs.tar.gz");
+    let f = std::fs::File::create(&archive).unwrap();
+    let gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+    let mut builder = tar::Builder::new(gz);
+    builder.append_dir_all(".", &src).unwrap();
+    builder.finish().unwrap();
+    archive
+}
+
+#[test]
+fn install_list_path_snapshot_remove_lifecycle() {
+    let base = std::env::temp_dir().join(format!("rustoot-smoke-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let data_dir = base.join("data");
+    let archive = make_rootfs_archive(&base);
+
+    let dd = format!("--data-dir={}", data_dir.display());
+    let archive_s = archive.display().to_string();
+
+    // install from local file
+    let out = run(rustoot().arg(&dd).args(["install", "smokebox", "--from-file", &archive_s]));
+    assert!(out.status.success(), "install failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).contains("smokebox"));
+
+    // list shows it
+    let out = run(rustoot().arg(&dd).arg("list"));
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("smokebox"));
+
+    // info resolves
+    let out = run(rustoot().arg(&dd).args(["info", "smokebox"]));
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("writable layer"));
+
+    // O(1) path index resolves guest paths beneath the rootfs
+    let out = run(rustoot().arg(&dd).args(["path", "smokebox", "/bin/hello"]));
+    assert!(out.status.success(), "path failed: {}", String::from_utf8_lossy(&out.stderr));
+    let resolved = stdout(&out);
+    assert!(resolved.contains("smokebox"), "resolved path: {resolved}");
+    assert!(Path::new(resolved.trim()).exists());
+
+    // traversal is refused / not found outside the jail
+    let out = run(rustoot().arg(&dd).args(["path", "smokebox", "/../../etc/passwd"]));
+    assert!(!out.status.success());
+
+    // snapshot create + verify + restore + delete
+    let out = run(rustoot().arg(&dd).args(["snapshot", "create", "smokebox", "base"]));
+    assert!(out.status.success(), "snapshot create: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = run(rustoot().arg(&dd).args(["snapshot", "list", "smokebox"]));
+    assert!(stdout(&out).contains("base"));
+
+    let out = run(rustoot().arg(&dd).args(["snapshot", "verify", "smokebox", "base"]));
+    assert!(out.status.success(), "verify: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = run(
+        rustoot()
+            .arg(&dd)
+            .args(["snapshot", "restore", "smokebox", "base", "--yes"]),
+    );
+    assert!(out.status.success(), "restore: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = run(
+        rustoot()
+            .arg(&dd)
+            .args(["snapshot", "delete", "smokebox", "base", "--yes"]),
+    );
+    assert!(out.status.success());
+
+    // doctor always runs and prints a report (exit code is host-dependent)
+    let out = run(rustoot().arg(&dd).arg("doctor"));
+    let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("capability probe"), "doctor output: {text}");
+
+    // remove cleans up
+    let out = run(rustoot().arg(&dd).args(["remove", "smokebox", "--yes"]));
+    assert!(out.status.success(), "remove: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!data_dir.join("distros/smokebox").exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

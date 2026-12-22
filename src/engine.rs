@@ -43,6 +43,9 @@ pub struct RunRequest {
     pub extra_env: Vec<(String, String)>,
     pub binds: Vec<Bind>,
     pub seccomp: SeccompProfileName,
+    /// true when the user explicitly passed --seccomp (controls the
+    /// proot-mode advisory so default runs stay quiet).
+    pub seccomp_explicit: bool,
     pub want_netns: bool,
     pub no_overlay: bool,
     pub user: UserInfo,
@@ -251,7 +254,7 @@ async fn run_proot(req: &RunRequest, env: &[(String, String)]) -> Result<i32> {
     let proot_bin = doctor::find_on_path("proot")
         .ok_or_else(|| anyhow::anyhow!("proot binary not found on PATH; install with `pkg install proot` (namespace engine is unavailable on this kernel)"))?;
 
-    if !matches!(req.seccomp, SeccompProfileName::Off) {
+    if req.seccomp_explicit && !matches!(req.seccomp, SeccompProfileName::Off) {
         eprintln!(
             "rustoot: warning: seccomp profile '{}' is not applied in proot fallback mode (guest syscalls reach proot's tracer); use the namespace engine (rooted/permissive kernel) for kernel-enforced filtering",
             req.seccomp.as_str()
