@@ -531,7 +531,7 @@ fn raw_openat(path: &str, flags: c_int) -> c_int {
         Ok(c) => c,
         Err(_) => return -1,
     };
-    unsafe {
+    (unsafe {
         raw_syscall4(
             libc::SYS_openat as i64,
             libc::AT_FDCWD as usize,
@@ -539,7 +539,7 @@ fn raw_openat(path: &str, flags: c_int) -> c_int {
             flags as usize,
             0o644,
         )
-    } as c_int
+    }) as c_int
 }
 
 /// Direct `svc` syscall helpers: bypass PLT lazy binding and guest
@@ -585,7 +585,7 @@ fn raw_access(path: &str, mode: c_int) -> bool {
         Ok(c) => c,
         Err(_) => return false,
     };
-    unsafe {
+    (unsafe {
         raw_syscall4(
             libc::SYS_faccessat as i64,
             libc::AT_FDCWD as usize,
@@ -593,7 +593,7 @@ fn raw_access(path: &str, mode: c_int) -> bool {
             mode as usize,
             0,
         )
-    } == 0
+    }) == 0
 }
 
 fn last_errno() -> i32 {
