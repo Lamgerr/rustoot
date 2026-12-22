@@ -1,0 +1,1068 @@
+//! librustoot_shim.so — LD_PRELOAD path-translation shim for the
+//! userspace loader engine.
+//!
+//! The guest's dynamic loader (invoked explicitly by rustoot) loads
+//! the guest libc; every libc call from the guest program then flows
+//! through this library first. Shim functions translate guest-absolute
+//! paths to host paths under $RUSTOOT_ROOTFS, track a logical guest
+//! cwd, fake uid/gid for the requested guest user, and rewrite
+//! execve() of guest programs/scripts — without ptrace, without
+//! namespaces, on stock Android kernels.
+//!
+//! Honest coverage limits (documented, not hidden):
+//!  - Static binaries and raw-syscall programs bypass libc entirely:
+//!    no interposition is possible there (the loader still execs them
+//!    from the rootfs; their absolute opens see the host filesystem).
+//!  - Variadic `execl*` family is not interposed (stable Rust cannot
+//!    define variadic functions); `execve`/`execv`/`execvp` are.
+//!  - The guest ld.so's own library loading bypasses preloads (that
+//!    is normal): rustoot's ELF loader resolves DT_NEEDED ahead of
+//!    time and passes host search dirs via LD_LIBRARY_PATH.
+//!  - /proc, /dev, /sys and /sdcard//storage/ pass through to the
+//!    host (kernel microscopes + shared storage look identical).
+
+#![allow(clippy::missing_safety_doc)]
+
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int, c_ulong, c_void};
+use std::sync::OnceLock;
+
+type ModeT = u32;
+
+// ---------------------------------------------------------------------------
+// environment accessors (read once)
+// ---------------------------------------------------------------------------
+
+fn rootfs() -> &'static str {
+    static V: OnceLock<String> = OnceLock::new();
+    V.get_or_init(|| {
+        std::env::var("RUSTOOT_ROOTFS").unwrap_or_default()
+    })
+}
+
+fn host_home() -> &'static str {
+    static V: OnceLock<String> = OnceLock::new();
+    V.get_or_init(|| std::env::var("RUSTOOT_HOST_HOME").unwrap_or_default())
+}
+
+fn guest_uid() -> u32 {
+    static V: OnceLock<u32> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("RUSTOOT_GUEST_UID").ok().and_then(|s| s.parse().ok()).unwrap_or(0))
+}
+
+fn guest_gid() -> u32 {
+    static V: OnceLock<u32> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("RUSTOOT_GUEST_GID").ok().and_then(|s| s.parse().ok()).unwrap_or(0))
+}
+
+fn guest_shell() -> &'static str {
+    static V: OnceLock<String> = OnceLock::new();
+    V.get_or_init(|| std::env::var("RUSTOOT_GUEST_SHELL").unwrap_or_else(|_| "/bin/sh".into()))
+}
+
+fn guest_cwd_initial() -> &'static str {
+    static V: OnceLock<String> = OnceLock::new();
+    V.get_or_init(|| {
+        let c = std::env::var("RUSTOOT_GUEST_CWD").unwrap_or_else(|_| "/".into());
+        normalize_guest(&c, "/")
+    })
+}
+
+// ---------------------------------------------------------------------------
+// path translation
+// ---------------------------------------------------------------------------
+
+/// Normalize a guest path (already absolute) collapsing `.`/`..`,
+/// clamping at the guest root — a guest can never name a host path
+/// outside the rootfs through this shim.
+fn normalize_guest(path: &str, _cwd: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+thread_local! {
+    static LOGICAL_CWD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn logical_cwd() -> String {
+    LOGICAL_CWD.with(|c| {
+        c.borrow().clone().unwrap_or_else(|| guest_cwd_initial().to_string())
+    })
+}
+
+fn set_logical_cwd(g: &str) {
+    LOGICAL_CWD.with(|c| *c.borrow_mut() = Some(g.to_string()));
+    // Keep children (exec'd guests) consistent through the environment.
+    unsafe {
+        let k = CString::new("RUSTOOT_GUEST_CWD").unwrap();
+        let v = CString::new(g).unwrap();
+        libc::setenv(k.as_ptr(), v.as_ptr(), 1);
+    }
+}
+
+/// Resolve a possibly-relative guest path to a normalized guest
+/// absolute path. Relative to dirfd: the host dir behind dirfd is
+/// guestified first, then joined.
+fn guest_abs(path: &str, dirfd: i32) -> String {
+    if path.starts_with('/') {
+        return normalize_guest(path, "/");
+    }
+    let base: String = if dirfd == libc::AT_FDCWD {
+        logical_cwd()
+    } else {
+        // Resolve the directory fd through /proc/self/fd (real readlinkn
+        // via dlsym — never our own interposed readlink).
+        let link = format!("/proc/self/fd/{dirfd}");
+        match real_readlink_str(&link) {
+            Some(host_dir) => guestify(&host_dir),
+            None => logical_cwd(),
+        }
+    };
+    let joined = if base.ends_with('/') {
+        format!("{base}{path}")
+    } else {
+        format!("{base}/{path}")
+    };
+    normalize_guest(&joined, "/")
+}
+
+fn is_passthrough(guest: &str) -> bool {
+    // Kernel interfaces and shared storage look the same inside/outside.
+    guest == "/proc"
+        || guest.starts_with("/proc/")
+        || guest == "/dev"
+        || guest.starts_with("/dev/")
+        || guest == "/sys"
+        || guest.starts_with("/sys/")
+        || guest == "/sdcard"
+        || guest.starts_with("/sdcard/")
+        || guest.starts_with("/storage/")
+}
+
+fn to_host(guest_abs_path: &str) -> String {
+    let root = rootfs();
+    if root.is_empty() {
+        return guest_abs_path.to_string();
+    }
+    if guest_abs_path == root || guest_abs_path.starts_with(&format!("{root}/")) {
+        return guest_abs_path.to_string();
+    }
+    // /root/host-home is bound to the real $HOME on the host.
+    let hh = host_home();
+    if !hh.is_empty() {
+        if guest_abs_path == "/root/host-home" {
+            return hh.to_string();
+        }
+        if let Some(rest) = guest_abs_path.strip_prefix("/root/host-home/") {
+            return format!("{hh}/{rest}");
+        }
+    }
+    if is_passthrough(guest_abs_path) {
+        return guest_abs_path.to_string();
+    }
+    format!("{root}{guest_abs_path}")
+}
+
+fn guestify(host_path: &str) -> String {
+    let root = rootfs();
+    if !root.is_empty() {
+        if let Some(rest) = host_path.strip_prefix(root) {
+            if rest.is_empty() {
+                return "/".to_string();
+            }
+            if let Some(r) = rest.strip_prefix('/') {
+                return format!("/{r}");
+            }
+        }
+    }
+    let hh = host_home();
+    if !hh.is_empty() {
+        if let Some(rest) = host_path.strip_prefix(hh) {
+            if rest.is_empty() {
+                return "/root/host-home".to_string();
+            }
+            if let Some(r) = rest.strip_prefix('/') {
+                return format!("/root/host-home/{r}");
+            }
+        }
+    }
+    host_path.to_string()
+}
+
+fn cstr(path: *const c_char) -> Option<String> {
+    if path.is_null() {
+        return None;
+    }
+    Some(unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// real-symbol resolution (RTLD_NEXT)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static SYM_CACHE: std::cell::RefCell<std::collections::HashMap<String, usize>> =
+        const { std::cell::RefCell::new(std::collections::HashMap::new()) };
+}
+
+fn real_symbol(name: &str) -> usize {
+    if let Some(p) = SYM_CACHE.with(|c| c.borrow().get(name).copied()) {
+        return p;
+    }
+    let cname = CString::new(name).unwrap();
+    // dlsym is in libc itself; RTLD_NEXT asks for the next definition
+    // after this preload library (i.e. the guest libc's own symbol).
+    let p = unsafe { libc::dlsym(libc::RTLD_NEXT, cname.as_ptr()) } as usize;
+    SYM_CACHE.with(|c| {
+        c.borrow_mut().insert(name.to_string(), p);
+    });
+    p
+}
+
+macro_rules! real_fn {
+    ($name:literal, $ty:ty) => {{
+        let p = real_symbol($name);
+        if p == 0 {
+            std::ptr::null::<c_void>() as *const $ty
+        } else {
+            p as *const $ty
+        }
+    }};
+}
+
+fn real_readlink_str(link: &str) -> Option<String> {
+    type F = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> isize;
+    let f = real_fn!("readlink", F);
+    if f.is_null() {
+        return None;
+    }
+    let cpath = CString::new(link).ok()?;
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe { (*f)(cpath.as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    if n < 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+fn last_errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+fn set_errno(e: i32) {
+    unsafe { *libc::__errno_location() = e };
+}
+
+// ---------------------------------------------------------------------------
+// open family
+// ---------------------------------------------------------------------------
+
+type OpenReal = unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int;
+type OpenAtReal = unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: ModeT) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, libc::AT_FDCWD);
+    let real = real_fn!("open", OpenReal);
+    if real.is_null() {
+        set_errno(libc::ENOSYS);
+        return -1;
+    }
+    (*real)(h.as_ptr(), flags, mode)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mode: ModeT) -> c_int {
+    open(path, flags, mode)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: ModeT) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, dirfd);
+    let real = real_fn!("openat", OpenAtReal);
+    if real.is_null() {
+        set_errno(libc::ENOSYS);
+        return -1;
+    }
+    (*real)(dirfd, h.as_ptr(), flags, mode)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openat64(dirfd: c_int, path: *const c_char, flags: c_int, mode: ModeT) -> c_int {
+    openat(dirfd, path, flags, mode)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn creat(path: *const c_char, mode: ModeT) -> c_int {
+    open(path, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, mode)
+}
+
+type FopenReal = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_void;
+
+#[no_mangle]
+pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut c_void {
+    let Some(p) = cstr(path) else { return std::ptr::null_mut() };
+    let h = translated(&p, libc::AT_FDCWD);
+    let real = real_fn!("fopen", FopenReal);
+    if real.is_null() {
+        set_errno(libc::ENOSYS);
+        return std::ptr::null_mut();
+    }
+    (*real)(h.as_ptr(), mode)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fopen64(path: *const c_char, mode: *const c_char) -> *mut c_void {
+    fopen(path, mode)
+}
+
+// ---------------------------------------------------------------------------
+// path metadata family
+// ---------------------------------------------------------------------------
+
+type StatReal = unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int;
+type AccessReal = unsafe extern "C" fn(*const c_char, c_int) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn stat(path: *const c_char, buf: *mut c_void) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, libc::AT_FDCWD);
+    let real = real_fn!("stat", StatReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    (*real)(h.as_ptr(), buf)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lstat(path: *const c_char, buf: *mut c_void) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, libc::AT_FDCWD);
+    let real = real_fn!("lstat", StatReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    (*real)(h.as_ptr(), buf)
+}
+
+// stat64 aliases (glibc large-file variants on 32-bit guests; harmless
+// on aarch64 where stat64 == stat).
+#[no_mangle]
+pub unsafe extern "C" fn stat64(path: *const c_char, buf: *mut c_void) -> c_int {
+    stat(path, buf)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lstat64(path: *mut c_void, buf: *mut c_void) -> c_int {
+    lstat(path as *const c_char, buf)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, libc::AT_FDCWD);
+    let real = real_fn!("access", AccessReal);
+    if real.is_null() {
+        set_errno(libc::ENOSYS);
+        return -1;
+    }
+    (*real)(h.as_ptr(), mode)
+}
+
+type FaccReal = unsafe extern "C" fn(c_int, *const c_char, c_int, c_int) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn faccessat(dirfd: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, dirfd);
+    let real = real_fn!("faccessat", FaccReal);
+    if real.is_null() {
+        set_errno(libc::ENOSYS);
+        return -1;
+    }
+    (*real)(dirfd, h.as_ptr(), mode, flags)
+}
+
+type FstatAtReal = unsafe extern "C" fn(c_int, *const c_char, *mut c_void, c_int) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn fstatat(dirfd: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, dirfd);
+    let real = real_fn!("fstatat", FstatAtReal);
+    if real.is_null() {
+        set_errno(libc::ENOSYS);
+        return -1;
+    }
+    (*real)(dirfd, h.as_ptr(), buf, flags)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fstatat64(dirfd: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) -> c_int {
+    fstatat(dirfd, path, buf, flags)
+}
+
+type StatxReal = unsafe extern "C" fn(c_int, *const c_char, c_int, c_ulong, *mut c_void) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn statx(dirfd: c_int, path: *const c_char, flags: c_int, mask: c_ulong, buf: *mut c_void) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, dirfd);
+    let real = real_fn!("statx", StatxReal);
+    if real.is_null() {
+        set_errno(libc::ENOSYS);
+        return -1;
+    }
+    (*real)(dirfd, h.as_ptr(), flags, mask, buf)
+}
+
+// ---------------------------------------------------------------------------
+// mutating operations
+// ---------------------------------------------------------------------------
+
+type MkdirReal = unsafe extern "C" fn(*const c_char, ModeT) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn mkdir(path: *const c_char, mode: ModeT) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, libc::AT_FDCWD);
+    let real = real_fn!("mkdir", MkdirReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    (*real)(h.as_ptr(), mode)
+}
+
+type MkdirAtReal = unsafe extern "C" fn(c_int, *const c_char, ModeT) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: ModeT) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, dirfd);
+    let real = real_fn!("mkdirat", MkdirAtReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    (*real)(dirfd, h.as_ptr(), mode)
+}
+
+macro_rules! path1_void {
+    ($realname:literal, $export:ident) => {
+        #[no_mangle]
+        pub unsafe extern "C" fn $export(path: *const c_char) -> c_int {
+            let Some(p) = cstr(path) else { return -1 };
+            let h = translated(&p, libc::AT_FDCWD);
+            type R = unsafe extern "C" fn(*const c_char) -> c_int;
+            let real = real_fn!($realname, R);
+            if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+            (*real)(h.as_ptr())
+        }
+    };
+}
+
+path1_void!("rmdir", rmdir);
+path1_void!("unlink", unlink);
+
+type UnlinkAtReal = unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, dirfd);
+    let real = real_fn!("unlinkat", UnlinkAtReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    (*real)(dirfd, h.as_ptr(), flags)
+}
+
+type RenameReal = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn rename(oldpath: *const c_char, newpath: *const c_char) -> c_int {
+    let (Some(a), Some(b)) = (cstr(oldpath), cstr(newpath)) else { return -1 };
+    let ha = translated(&a, libc::AT_FDCWD);
+    let hb = translated(&b, libc::AT_FDCWD);
+    let real = real_fn!("rename", RenameReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    (*real)(ha.as_ptr(), hb.as_ptr())
+}
+
+type RenameAtReal = unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn renameat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char) -> c_int {
+    let (Some(a), Some(b)) = (cstr(oldpath), cstr(newpath)) else { return -1 };
+    let ha = translated(&a, olddirfd);
+    let hb = translated(&b, newdirfd);
+    let real = real_fn!("renameat", RenameAtReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    (*real)(olddirfd, ha.as_ptr(), newdirfd, hb.as_ptr())
+}
+
+type RenameAt2Real = unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char, c_ulong) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn renameat2(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char, flags: c_ulong) -> c_int {
+    let (Some(a), Some(b)) = (cstr(oldpath), cstr(newpath)) else { return -1 };
+    let ha = translated(&a, olddirfd);
+    let hb = translated(&b, newdirfd);
+    let real = real_fn!("renameat2", RenameAt2Real);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    (*real)(olddirfd, ha.as_ptr(), newdirfd, hb.as_ptr(), flags)
+}
+
+type SymlinkReal = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
+    // Link target is stored verbatim (guest semantics); linkpath translates.
+    let Some(lp) = cstr(linkpath) else { return -1 };
+    let h = translated(&lp, libc::AT_FDCWD);
+    let real = real_fn!("symlink", SymlinkReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    (*real)(target, h.as_ptr())
+}
+
+type SymlinkAtReal = unsafe extern "C" fn(*const c_char, c_int, *const c_char) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn symlinkat(target: *const c_char, newdirfd: c_int, linkpath: *const c_char) -> c_int {
+    let Some(lp) = cstr(linkpath) else { return -1 };
+    let h = translated(&lp, newdirfd);
+    let real = real_fn!("symlinkat", SymlinkAtReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    (*real)(target, newdirfd, h.as_ptr())
+}
+
+type LinkReal = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn link(oldpath: *const c_char, newpath: *const c_char) -> c_int {
+    let (Some(a), Some(b)) = (cstr(oldpath), cstr(newpath)) else { return -1 };
+    let ha = translated(&a, libc::AT_FDCWD);
+    let hb = translated(&b, libc::AT_FDCWD);
+    let real = real_fn!("link", LinkReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    (*real)(ha.as_ptr(), hb.as_ptr())
+}
+
+type LinkAtReal = unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char, c_int) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn linkat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char, flags: c_int) -> c_int {
+    let (Some(a), Some(b)) = (cstr(oldpath), cstr(newpath)) else { return -1 };
+    let ha = translated(&a, olddirfd);
+    let hb = translated(&b, newdirfd);
+    let real = real_fn!("linkat", LinkAtReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    (*real)(olddirfd, ha.as_ptr(), newdirfd, hb.as_ptr(), flags)
+}
+
+// ---------------------------------------------------------------------------
+// readlink / opendir / chdir / getcwd
+// ---------------------------------------------------------------------------
+
+fn guestify_link_result(host_result: &str, buf: *mut c_char, bufsiz: usize) -> isize {
+    let g = guestify(host_result);
+    let bytes = g.as_bytes();
+    let n = bytes.len().min(bufsiz);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, n);
+    }
+    n as isize
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, bufsiz: usize) -> isize {
+    let Some(p) = cstr(path) else { return -1 };
+    // /proc/self/exe and friends: resolve through the real thing, then
+    // guestify the RESULT (the link itself lives on the host).
+    let h = translated(&p, libc::AT_FDCWD);
+    type R = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> isize;
+    let real = real_fn!("readlink", R);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    let mut tmp = vec![0u8; 4096];
+    let n = (*real)(h.as_ptr(), tmp.as_mut_ptr() as *mut c_char, tmp.len());
+    if n < 0 { return -1; }
+    let target = String::from_utf8_lossy(&tmp[..n as usize]).into_owned();
+    guestify_link_result(&target, buf, bufsiz)
+}
+
+type ReadlinkAtReal = unsafe extern "C" fn(c_int, *const c_char, *mut c_char, usize) -> isize;
+
+#[no_mangle]
+pub unsafe extern "C" fn readlinkat(dirfd: c_int, path: *const c_char, buf: *mut c_char, bufsiz: usize) -> isize {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, dirfd);
+    let real = real_fn!("readlinkat", ReadlinkAtReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    let mut tmp = vec![0u8; 4096];
+    let n = (*real)(dirfd, h.as_ptr(), tmp.as_mut_ptr() as *mut c_char, tmp.len());
+    if n < 0 { return -1; }
+    let target = String::from_utf8_lossy(&tmp[..n as usize]).into_owned();
+    guestify_link_result(&target, buf, bufsiz)
+}
+
+type OpendirReal = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+
+#[no_mangle]
+pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut c_void {
+    let Some(p) = cstr(path) else { return std::ptr::null_mut() };
+    let h = translated(&p, libc::AT_FDCWD);
+    let real = real_fn!("opendir", OpendirReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return std::ptr::null_mut(); }
+    (*real)(h.as_ptr())
+}
+
+type ChdirReal = unsafe extern "C" fn(*const c_char) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let g = guest_abs(&p, libc::AT_FDCWD);
+    let h = to_host(&g);
+    let hc = CString::new(h).unwrap_or_else(|_| CString::new(p.clone()).unwrap());
+    let real = real_fn!("chdir", ChdirReal);
+    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
+    let r = (*real)(hc.as_ptr());
+    if r == 0 {
+        set_logical_cwd(&g);
+    }
+    r
+}
+
+type GetcwdReal = unsafe extern "C" fn(*mut c_char, usize) -> *mut c_char;
+
+#[no_mangle]
+pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
+    // The logical cwd is authoritative inside the guest.
+    let g = logical_cwd();
+    let bytes = g.as_bytes();
+    if buf.is_null() {
+        // glibc allocates when buf is NULL (size ignored).
+        type R = unsafe extern "C" fn(*mut c_char, usize) -> *mut c_char;
+        let real = real_fn!("getcwd", R);
+        if !real.is_null() {
+            let mut tmp = vec![0u8; 4096];
+            let r = (*real)(tmp.as_mut_ptr() as *mut c_char, tmp.len());
+            if !r.is_null() {
+                let host = String::from_utf8_lossy(&tmp[..std::ffi::CStr::from_ptr(r).to_bytes().len()]).into_owned();
+                let guest = guestify(&host);
+                let alloc = CString::new(guest).unwrap();
+                return alloc.into_raw() as *mut c_char;
+            }
+        }
+        return std::ptr::null_mut();
+    }
+    if size <= bytes.len() {
+        set_errno(libc::ERANGE);
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len());
+        *buf.add(bytes.len()) = 0;
+    }
+    buf
+}
+
+// ---------------------------------------------------------------------------
+// exec family (path translation + script handling + env preservation)
+// ---------------------------------------------------------------------------
+
+type ExecveReal = unsafe extern "C" fn(*const c_char, *const *const c_char, *const *const c_char) -> c_int;
+
+unsafe fn read_head(host_path: &str, n: usize) -> Option<Vec<u8>> {
+    type R = unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int;
+    let real = real_fn!("open", R);
+    if real.is_null() {
+        return None;
+    }
+    let c = CString::new(host_path).ok()?;
+    let fd = (*real)(c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC, 0);
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; n];
+    let rd = libc::read(fd, buf.as_mut_ptr() as *mut c_void, n);
+    libc::close(fd);
+    if rd <= 0 {
+        return None;
+    }
+    buf.truncate(rd as usize);
+    Some(buf)
+}
+
+/// If `host` is a script, return (interpreter guest path, optional arg).
+fn script_interp(host: &str) -> Option<(String, Option<String>)> {
+    let head = read_head(host, 256)?;
+    if !head.starts_with(b"#!") {
+        return None;
+    }
+    let line_end = head.iter().position(|&b| b == b'\n').unwrap_or(head.len());
+    let line = String::from_utf8_lossy(&head[2..line_end]).trim().to_string();
+    let mut it = line.splitn(2, |c: char| c.is_whitespace());
+    let interp = it.next()?.trim().to_string();
+    if interp.is_empty() {
+        return None;
+    }
+    let opt = it.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    Some((interp, opt))
+}
+
+unsafe fn execve_translated(
+    guest_path: &str,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> c_int {
+    let root = rootfs().to_string();
+    let guest_abs_path = guest_abs(guest_path, libc::AT_FDCWD);
+    let host_path = to_host(&guest_abs_path);
+
+    // Build owned copies of argv/envp (caller pointers may be anywhere).
+    let mut argv_owned: Vec<CString> = Vec::new();
+    if !argv.is_null() {
+        let mut i = 0;
+        loop {
+            let p = *argv.add(i);
+            if p.is_null() {
+                break;
+            }
+            argv_owned.push(CStr::from_ptr(p).to_str().map(|s| CString::new(s).unwrap_or_default()).unwrap_or_default());
+            i += 1;
+        }
+    }
+    let mut env_owned: Vec<CString> = Vec::new();
+    if !envp.is_null() {
+        let mut i = 0;
+        loop {
+            let p = *envp.add(i);
+            if p.is_null() {
+                break;
+            }
+            env_owned.push(CStr::from_ptr(p).to_str().map(|s| CString::new(s).unwrap_or_default()).unwrap_or_default());
+            i += 1;
+        }
+    }
+    // Preserve loader-critical vars even if the caller handed us a
+    // sanitized envp (sudo-style env clearing must not drop the shim).
+    for key in ["LD_PRELOAD", "LD_LIBRARY_PATH", "RUSTOOT_ROOTFS", "RUSTOOT_GUEST_CWD", "RUSTOOT_GUEST_UID", "RUSTOOT_GUEST_GID", "RUSTOOT_HOST_HOME"] {
+        if !env_owned.iter().any(|e| e.to_string_lossy().starts_with(&format!("{key}="))) {
+            if let Ok(v) = std::env::var(key) {
+                env_owned.push(CString::new(format!("{key}={v}")).unwrap());
+            }
+        }
+    }
+
+    let real = real_fn!("execve", ExecveReal);
+    if real.is_null() {
+        set_errno(libc::ENOSYS);
+        return -1;
+    }
+
+    // Script? The kernel would look up the interpreter on the HOST
+    // (missing) — so translate here: exec host(interp) [interp, host_script, ...].
+    if let Some((interp_guest, opt_arg)) = script_interp(&host_path) {
+        // #!/usr/bin/env prog -> resolve prog in the guest PATH.
+        let (final_interp_guest, script_arg_override): (String, Option<String>) =
+            if interp_guest.ends_with("/env") || interp_guest == "/usr/bin/env" {
+                let prog_name = opt_arg.clone().unwrap_or_default();
+                let prog_name = prog_name.split_whitespace().next().unwrap_or("").to_string();
+                match resolve_in_guest_path(&prog_name) {
+                    Some(resolved) => (resolved, None),
+                    None => {
+                        set_errno(libc::ENOENT);
+                        return -1;
+                    }
+                }
+            } else {
+                (interp_guest, None)
+            };
+        let _ = script_arg_override;
+        let interp_host = to_host(&guest_abs(&final_interp_guest, libc::AT_FDCWD));
+        let interp_bin = match interp_binary(final_interp_guest.as_str(), &host_path) {
+            Some(b) => b,
+            None => {
+                set_errno(libc::ENOENT);
+                return -1;
+            }
+        };
+        let _ = interp_host;
+        let mut new_argv: Vec<CString> = Vec::new();
+        new_argv.push(CString::new(interp_bin.0.clone()).unwrap()); // argv0 = interp guest path
+        if let Some(opt) = &interp_bin.1 {
+            new_argv.push(CString::new(opt.clone()).unwrap());
+        }
+        new_argv.push(CString::new(host_path.clone()).unwrap()); // script, host path
+        // Original argv[1..] become the script's arguments.
+        for a in argv_owned.iter().skip(1) {
+            new_argv.push(a.clone());
+        }
+        let argv_ptrs: Vec<*const c_char> = new_argv.iter().map(|c| c.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
+        let env_ptrs: Vec<*const c_char> = env_owned.iter().map(|c| c.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
+        return (*real)(CString::new(interp_bin.2).unwrap().as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+    }
+
+    // Regular binary: exec the host path. argv/envp owned copies keep
+    // pointers valid for the call (execve does not return on success).
+    let prog_c = CString::new(host_path).unwrap();
+    let _ = root;
+    let argv_ptrs: Vec<*const c_char> = argv_owned.iter().map(|c| c.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
+    let env_ptrs: Vec<*const c_char> = env_owned.iter().map(|c| c.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
+    (*real)(prog_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr())
+}
+
+/// For script interpreters: (guest argv0 name, optional arg, host path).
+/// When the env-trick resolved to a real binary, the interpreter IS that
+/// binary and the script becomes its first argument.
+fn interp_binary(final_interp_guest: &str, _script_host: &str) -> Option<(String, Option<String>, String)> {
+    let host = to_host(final_interp_guest);
+    Some((final_interp_guest.to_string(), None, host))
+}
+
+fn resolve_in_guest_path(prog: &str) -> Option<String> {
+    if prog.contains('/') {
+        let g = guest_abs(prog, libc::AT_FDCWD);
+        let h = to_host(&g);
+        let c = CString::new(h).ok()?;
+        if unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0 {
+            return Some(g);
+        }
+        return None;
+    }
+    let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+    for dir in path_env.split(':').filter(|d| !d.is_empty()) {
+        let cand = format!("{}/{prog}", dir.trim_end_matches('/'));
+        let g = guest_abs(&cand, libc::AT_FDCWD);
+        let h = to_host(&g);
+        if let Ok(c) = CString::new(h) {
+            if unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0 {
+                return Some(g);
+            }
+        }
+    }
+    None
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn execve(
+    path: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    execve_translated(&p, argv, envp)
+}
+
+type ExecvReal = unsafe extern "C" fn(*const c_char, *const *const c_char) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn execv(path: *const c_char, argv: *const *const c_char) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    collect_envp_from_environ(|envp| execve_translated(&p, argv, envp))
+}
+
+type ExecvpReal = unsafe extern "C" fn(*const c_char, *const *const c_char) -> c_int;
+
+#[no_mangle]
+pub unsafe extern "C" fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int {
+    let Some(f) = cstr(file) else { return -1 };
+    if !f.contains('/') {
+        if let Some(resolved) = resolve_in_guest_path(&f) {
+            return collect_envp_from_environ(|envp| execve_translated(&resolved, argv, envp));
+        }
+        set_errno(libc::ENOENT);
+        return -1;
+    }
+    collect_envp_from_environ(|envp| execve_translated(&f, argv, envp))
+}
+
+unsafe fn collect_envp_from_environ<F: FnOnce(*const *const c_char) -> c_int>(f: F) -> c_int {
+    extern "C" {
+        static environ: *mut *mut c_char;
+    }
+    f(environ as *const *const c_char)
+}
+
+// ---------------------------------------------------------------------------
+// dlopen + fake identity
+// ---------------------------------------------------------------------------
+
+type DlopenReal = unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void;
+
+#[no_mangle]
+pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void {
+    let real = real_fn!("dlopen", DlopenReal);
+    if real.is_null() {
+        set_errno(libc::ENOSYS);
+        return std::ptr::null_mut();
+    }
+    if filename.is_null() {
+        return (*real)(std::ptr::null(), flags);
+    }
+    let Some(p) = cstr(filename) else { return std::ptr::null_mut() };
+    if !p.contains('/') {
+        // Bare soname: guest ld.so searches LD_LIBRARY_PATH (host dirs
+        // prepared by rustoot) — correct as-is.
+        return (*real)(filename, flags);
+    }
+    let h = translated(&p, libc::AT_FDCWD);
+    (*real)(h.as_ptr(), flags)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getuid() -> u32 {
+    guest_uid()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn geteuid() -> u32 {
+    guest_uid()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getgid() -> u32 {
+    guest_gid()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getegid() -> u32 {
+    guest_gid()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getresuid(ruid: *mut u32, euid: *mut u32, suid: *mut u32) -> c_int {
+    unsafe {
+        if !ruid.is_null() { *ruid = guest_uid(); }
+        if !euid.is_null() { *euid = guest_uid(); }
+        if !suid.is_null() { *suid = guest_uid(); }
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getresgid(rgid: *mut u32, egid: *mut u32, sgid: *mut u32) -> c_int {
+    unsafe {
+        if !rgid.is_null() { *rgid = guest_gid(); }
+        if !egid.is_null() { *egid = guest_gid(); }
+        if !sgid.is_null() { *sgid = guest_gid(); }
+    }
+    0
+}
+
+// Privilege drops to anything other than the faked identity are
+// absorbed: the process really runs as the host uid, and the guest
+// asked for the faked one. Returning success mirrors fakechroot.
+macro_rules! setid_noop {
+    ($export:ident, $realname:literal) => {
+        #[no_mangle]
+        pub unsafe extern "C" fn $export(_id: u32) -> c_int {
+            0
+        }
+    };
+}
+setid_noop!(setuid, "setuid");
+setid_noop!(seteuid, "seteuid");
+setid_noop!(setgid, "setgid");
+setid_noop!(setegid, "setegid");
+setid_noop!(setreuid, "setreuid");
+setid_noop!(setregid, "setregid");
+
+// Ownership changes under the rootfs would fail host-side (real uid
+// owns the files); the guest-visible result is success, like
+// fakechroot. Ownership OUTSIDE the rootfs (e.g. /sdcard) uses the
+// real call so shared-storage semantics stay truthful.
+#[no_mangle]
+pub unsafe extern "C" fn chown(path: *const c_char, _uid: u32, _gid: u32) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let g = guest_abs(&p, libc::AT_FDCWD);
+    if is_passthrough(&g) {
+        type R = unsafe extern "C" fn(*const c_char, u32, u32) -> c_int;
+        let real = real_fn!("chown", R);
+        if real.is_null() { return 0; }
+        let h = translated(&p, libc::AT_FDCWD);
+        return (*real)(h.as_ptr(), _uid, _gid);
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lchown(path: *const c_char, uid: u32, gid: u32) -> c_int {
+    chown(path, uid, gid)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fchownat(dirfd: c_int, path: *const c_char, uid: u32, gid: u32, flags: c_int) -> c_int {
+    let _ = (dirfd, uid, gid, flags);
+    let Some(p) = cstr(path) else { return -1 };
+    let g = guest_abs(&p, dirfd);
+    if is_passthrough(&g) {
+        type R = unsafe extern "C" fn(c_int, *const c_char, u32, u32, c_int) -> c_int;
+        let real = real_fn!("fchownat", R);
+        if real.is_null() { return 0; }
+        let h = translated(&p, dirfd);
+        return (*real)(dirfd, h.as_ptr(), uid, gid, flags);
+    }
+    0
+}
+
+// getpwuid for the faked identity: root entry with guest shell/home.
+#[repr(C)]
+struct Passwd {
+    pw_name: *const c_char,
+    pw_passwd: *const c_char,
+    pw_uid: u32,
+    pw_gid: u32,
+    pw_gecos: *const c_char,
+    pw_dir: *const c_char,
+    pw_shell: *const c_char,
+}
+
+static mut ROOT_PASSWD: Passwd = Passwd {
+    pw_name: b"root\0".as_ptr() as *const c_char,
+    pw_passwd: b"x\0".as_ptr() as *const c_char,
+    pw_uid: 0,
+    pw_gid: 0,
+    pw_gecos: b"root\0".as_ptr() as *const c_char,
+    pw_dir: b"/root\0".as_ptr() as *const c_char,
+    pw_shell: b"/bin/sh\0".as_ptr() as *const c_char,
+};
+
+#[no_mangle]
+pub unsafe extern "C" fn getpwuid(uid: u32) -> *mut c_void {
+    if uid == guest_uid() && uid == 0 {
+        ROOT_PASSWD.pw_shell = guest_shell().as_ptr() as *const c_char;
+        return &raw mut ROOT_PASSWD as *mut c_void;
+    }
+    type R = unsafe extern "C" fn(u32) -> *mut c_void;
+    let real = real_fn!("getpwuid", R);
+    if real.is_null() { return std::ptr::null_mut(); }
+    (*real)(uid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_clamps_at_root() {
+        assert_eq!(normalize_guest("/usr/bin/../lib/x", "/"), "/usr/lib/x");
+        assert_eq!(normalize_guest("/../../etc/passwd", "/"), "/etc/passwd");
+        assert_eq!(normalize_guest("/", "/"), "/");
+        assert_eq!(normalize_guest("/a/b/../../c", "/"), "/c");
+    }
+
+    #[test]
+    fn passthrough_prefixes() {
+        assert!(is_passthrough("/proc/self/exe"));
+        assert!(is_passthrough("/dev/null"));
+        assert!(is_passthrough("/sdcard/DCIM/x.jpg"));
+        assert!(!is_passthrough("/usr/bin/bash"));
+        assert!(!is_passthrough("/etc/hosts"));
+    }
+}

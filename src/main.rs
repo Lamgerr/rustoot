@@ -8,8 +8,9 @@
 //!    before exec in namespace mode,
 //!  * namespace engine (clone + user/mount/pid/uts/ipc/net namespaces,
 //!    pivot_root, overlayfs) where the kernel permits it,
-//!  * proot fallback supervisor (tokio) on stock Android kernels that
-//!    block unprivileged namespaces,
+//!  * userspace loader engine (ELF interpreter exec + LD_PRELOAD
+//!    shim path translation) on stock Android kernels that block
+//!    unprivileged namespaces — no proot anywhere,
 //!  * FUSE-passthrough and other Android-12+ features are detected by
 //!    `doctor` and reported honestly when the kernel lacks them.
 
@@ -18,10 +19,12 @@ mod config;
 mod distro;
 mod doctor;
 mod elfcheck;
+mod binds;
+mod elfload;
 mod engine;
+mod engine_loader;
 mod engine_mounts;
 mod engine_namespace;
-mod engine_proot;
 mod error;
 mod pathindex;
 mod pathjail;
@@ -354,11 +357,10 @@ async fn cmd_run(paths: &Paths, cfg: &Config, a: cli::RunArgs) -> Result<i32> {
     }
     let mut binds: Vec<Bind> = Vec::new();
     pushes_binds(&mut binds, &cfg.default_binds)?;
-    binds.extend(engine_proot::default_binds());
+    binds.extend(binds::default_binds());
     for b in &a.binds {
-        binds.push(engine_proot::parse_bind(b)?);
+        binds.push(binds::parse_bind(b)?);
     }
-    let seccomp_explicit = a.seccomp.is_some();
     let seccomp = match &a.seccomp {
         Some(s) => SeccompProfileName::parse(s)?,
         None => cfg.seccomp_profile.clone(),
@@ -375,7 +377,6 @@ async fn cmd_run(paths: &Paths, cfg: &Config, a: cli::RunArgs) -> Result<i32> {
         extra_env,
         binds,
         seccomp,
-        seccomp_explicit,
         want_netns: a.netns,
         no_overlay: a.no_overlay,
         user,
@@ -384,11 +385,11 @@ async fn cmd_run(paths: &Paths, cfg: &Config, a: cli::RunArgs) -> Result<i32> {
     Ok(code)
 }
 
-use engine_proot::Bind;
+use binds::Bind;
 
 fn pushes_binds(out: &mut Vec<Bind>, specs: &[String]) -> Result<()> {
     for s in specs {
-        match engine_proot::parse_bind(s) {
+        match binds::parse_bind(s) {
             Ok(b) => out.push(b),
             Err(e) => log::warn!("ignoring invalid default_binds entry '{s}': {e:#}"),
         }
@@ -482,7 +483,7 @@ fn cmd_info(paths: &Paths, distro: Option<&str>) -> Result<i32> {
     println!("  data dir   : {}", paths.data_dir.display());
     println!("  config     : {}", paths.config_file.display());
     println!("  openat2    : {}", pathjail::probe().as_str());
-    println!("  namespaces : {}", if doctor::namespaces_available() { "available" } else { "blocked (proot fallback)" });
+    println!("  namespaces : {}", if doctor::namespaces_available() { "available" } else { "blocked (userspace loader)" });
     match distro {
         None => {
             let metas = state::DistroMeta::list_installed(paths)?;
@@ -673,7 +674,7 @@ fn cmd_config(paths: &Paths, cfg: &Config, action: cli::ConfigAction) -> Result<
             match key.as_str() {
                 "seccomp_profile" => cfg.seccomp_profile = SeccompProfileName::parse(&value)?,
                 "keep_cache" => cfg.keep_cache = parse_bool(&value, &key)?,
-                "force_proot" => cfg.force_proot = parse_bool(&value, &key)?,
+                "force_loader" | "force_proot" => cfg.force_loader = parse_bool(&value, &key)?,
                 "force_namespace" => cfg.force_namespace = parse_bool(&value, &key)?,
                 "default_binds" => {
                     cfg.default_binds = if value.is_empty() {
@@ -683,7 +684,7 @@ fn cmd_config(paths: &Paths, cfg: &Config, action: cli::ConfigAction) -> Result<
                     };
                 }
                 other => anyhow::bail!(
-                    "unknown config key '{other}' (expected: seccomp_profile, keep_cache, force_proot, force_namespace, default_binds)"
+                    "unknown config key '{other}' (expected: seccomp_profile, keep_cache, force_loader, force_namespace, default_binds)"
                 ),
             }
             paths.save_config(&cfg)?;

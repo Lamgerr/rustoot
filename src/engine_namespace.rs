@@ -15,7 +15,7 @@
 
 use crate::config::SeccompProfileName;
 use crate::engine_mounts as mounts;
-use crate::engine_proot::Bind;
+use crate::binds::Bind;
 use anyhow::Result;
 use std::ffi::CString;
 use std::io::Write;

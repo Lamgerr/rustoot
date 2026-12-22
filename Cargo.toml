@@ -1,11 +1,16 @@
 [package]
 name = "rustoot"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Hybrid-kernel rootless Linux environment engine for Android (Termux): openat2 path jail, seccomp-bpf hardening, namespace engine where permitted, proot fallback on stock kernels"
 license = "MIT"
 readme = "README.md"
 rust-version = "1.85"
+
+[lib]
+name = "rustoot_shim"
+path = "src/shim.rs"
+crate-type = ["cdylib"]
 
 [dependencies]
 anyhow = "1"

@@ -101,17 +101,17 @@ pub fn run(paths: &Paths) -> Result<Report> {
     let userns = probe_unshare(libc::CLONE_NEWUSER);
     checks.push(Check {
         name: "user namespace".into(),
-        status: if userns { Status::Pass } else { Status::Fail },
+        status: if userns { Status::Pass } else { Status::Warn },
         detail: if userns {
             "unshare(CLONE_NEWUSER) succeeded".into()
         } else {
-            "unshare(CLONE_NEWUSER) denied — stock Android blocks app user namespaces; proot fallback will be used".into()
+            "unshare(CLONE_NEWUSER) denied — stock Android blocks app user namespaces; userspace loader engine covers execution".into()
         },
     });
     let mountns = probe_unshare(libc::CLONE_NEWNS);
     checks.push(Check {
         name: "mount namespace".into(),
-        status: if mountns { Status::Pass } else { Status::Fail },
+        status: if mountns { Status::Pass } else { Status::Warn },
         detail: if mountns {
             "unshare(CLONE_NEWNS) succeeded".into()
         } else {
@@ -135,7 +135,7 @@ pub fn run(paths: &Paths) -> Result<Report> {
         detail: if namespaces_ok {
             "clone()+namespaces path available".into()
         } else {
-            "unavailable on this kernel — Hybrid fallback (proot) is the execution engine".into()
+            "unavailable on this kernel — userspace ELF loader (LD_PRELOAD shim) is the execution engine".into()
         },
     });
 
@@ -160,8 +160,9 @@ pub fn run(paths: &Paths) -> Result<Report> {
     // --- FUSE passthrough --------------------------------------------------
     checks.push(fuse_check(&kv));
 
-    // --- proot fallback ----------------------------------------------------
-    checks.push(proot_check());
+    // --- userspace loader + shim -------------------------------------------
+    checks.push(shim_check());
+    checks.push(usernotif_check());
 
     // --- resources ---------------------------------------------------------
     let data_home = paths.data_dir.clone();
@@ -315,18 +316,80 @@ fn fuse_check(kernel: &(u64, u64, u64)) -> Check {
     }
 }
 
-fn proot_check() -> Check {
-    match find_on_path("proot") {
+fn shim_check() -> Check {
+    match crate::elfload::find_shim() {
         Some(p) => Check {
-            name: "proot fallback".into(),
+            name: "LD_PRELOAD shim".into(),
             status: Status::Pass,
-            detail: format!("found at {}", p.display()),
+            detail: format!("librustoot_shim.so found at {}", p.display()),
         },
         None => Check {
-            name: "proot fallback".into(),
-            status: Status::Warn,
-            detail: "proot not on PATH (install with `pkg install proot`); without namespaces or proot, `run` cannot execute guests".into(),
+            name: "LD_PRELOAD shim".into(),
+            status: Status::Fail,
+            detail: "librustoot_shim.so not found (expected next to the rustoot binary or in $PREFIX/lib/rustoot/); userspace loader cannot run guests without it".into(),
         },
+    }
+}
+
+/// Probe SECCOMP_RET_USER_NOTIF support in a disposable child:
+/// install a notify filter with NEW_LISTENER for openat; exit 0 iff
+/// the listener fd was granted. Informational: today's loader engine
+/// uses LD_PRELOAD interception, which needs no kernel support.
+fn usernotif_check() -> Check {
+    let supported = probe_usernotif();
+    Check {
+        name: "seccomp user-notif".into(),
+        status: if supported { Status::Pass } else { Status::Warn },
+        detail: if supported {
+            "SECCOMP_RET_USER_NOTIF listener installable (kernel >= 5.0 path available for future engines)".into()
+        } else {
+            "not installable on this kernel (EINVAL expected on 4.19); LD_PRELOAD loader path is used instead".into()
+        },
+    }
+}
+
+fn probe_usernotif() -> bool {
+    unsafe {
+        let pid = libc::fork();
+        if pid < 0 {
+            return false;
+        }
+        if pid == 0 {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                libc::_exit(2);
+            }
+            // sock_filter: LD nr; JEQ 56 (openat aarch64) -> RET USER_NOTIF; else RET ALLOW
+            // x86_64 openat is 257.
+            #[cfg(target_arch = "aarch64")]
+            const OPENAT_NR: u32 = 56;
+            #[cfg(target_arch = "x86_64")]
+            const OPENAT_NR: u32 = 257;
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            const OPENAT_NR: u32 = 56;
+            #[repr(C)]
+            struct SockFilter { code: u16, jt: u8, jf: u8, k: u32 }
+            #[repr(C)]
+            struct SockFprog { len: u16, filter: *const SockFilter }
+            let prog: [SockFilter; 4] = [
+                SockFilter { code: 0x20, jt: 0, jf: 0, k: 0 },
+                SockFilter { code: 0x15, jt: 0, jf: 1, k: OPENAT_NR },
+                SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x7fc0_0000 },
+                SockFilter { code: 0x06, jt: 0, jf: 0, k: 0x7fff_0000 },
+            ];
+            let fp = SockFprog { len: 4, filter: prog.as_ptr() };
+            let fd = libc::syscall(
+                libc::SYS_seccomp as libc::c_long,
+                1,   // SECCOMP_SET_MODE_FILTER
+                8,   // SECCOMP_FILTER_FLAG_NEW_LISTENER
+                &fp as *const SockFprog,
+            );
+            libc::_exit(if fd >= 0 { 0 } else { 3 });
+        }
+        let mut status: libc::c_int = 0;
+        if libc::waitpid(pid, &mut status, 0) < 0 {
+            return false;
+        }
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
     }
 }
 

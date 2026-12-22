@@ -2,32 +2,37 @@
 //!
 //! Selection order:
 //!   1. namespace engine when the kernel allows it (rooted/permissive),
-//!   2. proot fallback otherwise (stock Android — the common case),
-//! with RUSTOOT_FORCE_PROOT / RUSTOOT_FORCE_NS / config overrides.
-//! The proot supervisor runs on tokio: it spawns the child with
-//! inherited stdio, forwards SIGINT/SIGTERM/SIGHUP/SIGQUIT, and
-//! propagates the exact exit status (128+n for signals).
+//!   2. userspace loader engine otherwise (stock Android — the common
+//!      case): goblin-planned interpreter exec + LD_PRELOAD shim.
+//! There is deliberately NO proot path: replaces-the-engine is the
+//! project premise (see APOLOGY.txt for why the old fallback was a
+//! failure, not a feature).
+//!
+//! The supervisor spawns children with inherited stdio, forwards
+//! SIGINT/SIGTERM/SIGHUP/SIGQUIT, propagates the exact exit status
+//! (128+n for signals), and installs the seccomp profile in the child
+//! via pre_exec (fail-closed for `strict`, best-effort otherwise).
 
+use crate::binds::Bind;
 use crate::config::{Config, SeccompProfileName};
 use crate::doctor;
 use crate::engine_namespace::{self, NamespaceSpec, PreExec};
-use crate::engine_proot::{self, Bind, ProotSpec};
 use crate::state::DistroMeta;
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineKind {
     Namespace,
-    Proot,
+    Loader,
 }
 
 impl EngineKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Namespace => "namespace",
-            Self::Proot => "proot",
+            Self::Loader => "loader",
         }
     }
 }
@@ -43,9 +48,6 @@ pub struct RunRequest {
     pub extra_env: Vec<(String, String)>,
     pub binds: Vec<Bind>,
     pub seccomp: SeccompProfileName,
-    /// true when the user explicitly passed --seccomp (controls the
-    /// proot-mode advisory so default runs stay quiet).
-    pub seccomp_explicit: bool,
     pub want_netns: bool,
     pub no_overlay: bool,
     pub user: UserInfo,
@@ -153,8 +155,8 @@ fn env_flag(name: &str) -> bool {
 }
 
 pub fn select_engine(cfg: &Config) -> EngineKind {
-    if cfg.force_proot || env_flag("RUSTOOT_FORCE_PROOT") {
-        return EngineKind::Proot;
+    if cfg.force_loader || env_flag("RUSTOOT_FORCE_LOADER") || env_flag("RUSTOOT_FORCE_PROOT") {
+        return EngineKind::Loader;
     }
     if cfg.force_namespace || env_flag("RUSTOOT_FORCE_NS") {
         return EngineKind::Namespace;
@@ -162,25 +164,18 @@ pub fn select_engine(cfg: &Config) -> EngineKind {
     if doctor::namespaces_available() {
         EngineKind::Namespace
     } else {
-        EngineKind::Proot
+        EngineKind::Loader
     }
 }
 
 /// Execute a guest command. Returns the guest exit code.
 pub async fn execute(req: RunRequest, cfg: &Config) -> Result<i32> {
-    // Ensure the guest working directory exists (host side) for proot;
-    // the namespace engine also creates it after pivot_root.
+    // Ensure the guest working directory exists (host side).
     let _ = std::fs::create_dir_all(req.rootfs_host.join(req.guest_cwd.trim_start_matches('/')));
 
     let hostname = format!("rustoot-{}", req.meta.name);
     let env = guest_env(&req.meta, &hostname, &req.extra_env, &req.user);
     let kind = select_engine(cfg);
-
-    // ELF preflight for direct commands (both engines benefit: clear
-    // architecture errors instead of kernel Exec-format noise).
-    if !req.argv.is_empty() {
-        preflight_elf(&req)?;
-    }
 
     match kind {
         EngineKind::Namespace => {
@@ -206,95 +201,94 @@ pub async fn execute(req: RunRequest, cfg: &Config) -> Result<i32> {
             match engine_namespace::run(&spec) {
                 Ok(code) => Ok(code),
                 Err(PreExec { message, fallback_ok }) if fallback_ok && !cfg_fallback => {
-                    log::warn!("namespace engine could not start guest ({message}); falling back to proot");
-                    eprintln!("rustoot: namespace engine unavailable ({message}); using proot fallback");
-                    run_proot(&req, &env).await
+                    log::warn!("namespace engine could not start guest ({message}); falling back to userspace loader");
+                    eprintln!("rustoot: namespace engine unavailable ({message}); using userspace loader");
+                    crate::engine_loader::run_loader(&req, &env).await
                 }
                 Err(PreExec { message, .. }) => {
                     anyhow::bail!("namespace engine failed before exec: {message}");
                 }
             }
         }
-        EngineKind::Proot => run_proot(&req, &env).await,
+        EngineKind::Loader => crate::engine_loader::run_loader(&req, &env).await,
     }
 }
 
-fn preflight_elf(req: &RunRequest) -> Result<()> {
-    // Resolve argv[0] inside the rootfs jail when it is a path or a
-    // PATH-resolvable name; unresolvable names are left to exec to report.
-    let prog = &req.argv[0];
-    let host_path: Option<PathBuf> = if prog.contains('/') {
-        let guest_abs = if prog.starts_with('/') { prog.clone() } else { format!("/{}", prog.trim_start_matches("./")) };
-        let jail = crate::pathjail::Jail::open_root(&req.rootfs_host).ok();
-        jail.and_then(|j| j.lexical_join(&guest_abs).ok())
-    } else {
-        // search guest PATH through the index-free jail check
-        let mut found = None;
-        for dir in ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"] {
-            let cand = format!("{dir}/{prog}");
-            if req.rootfs_host.join(cand.trim_start_matches('/')).is_file() {
-                found = Some(req.rootfs_host.join(cand.trim_start_matches('/')));
-                break;
-            }
-        }
-        found
-    };
-    let Some(host_path) = host_path else {
-        return Ok(());
-    };
-    if let Ok(Some(info)) = crate::elfcheck::inspect(&host_path) {
-        if let Some(why) = crate::elfcheck::incompatibility(&info) {
-            anyhow::bail!("cannot run '{}' in distro '{}': {why} (binary: {})", prog, req.meta.name, host_path.display());
-        }
-    }
-    Ok(())
-}
+/// Spawn a child under the tokio supervisor with inherited stdio,
+/// signal forwarding, proxy-env passthrough, and (for the loader
+/// engine) the seccomp profile installed in the child via pre_exec.
+/// `program` is the host path to exec; `argv[0]` becomes the child's
+/// argv0 exactly (guest-path conventions handled by the caller).
+pub async fn spawn_supervised(
+    program: &Path,
+    argv: &[String],
+    env: &[(String, String)],
+    cwd_host: &Path,
+    seccomp: &SeccompProfileName,
+) -> Result<i32> {
+    use std::os::unix::process::CommandExt;
 
-async fn run_proot(req: &RunRequest, env: &[(String, String)]) -> Result<i32> {
-    let proot_bin = doctor::find_on_path("proot")
-        .ok_or_else(|| anyhow::anyhow!("proot binary not found on PATH; install with `pkg install proot` (namespace engine is unavailable on this kernel)"))?;
-
-    if req.seccomp_explicit && !matches!(req.seccomp, SeccompProfileName::Off) {
-        eprintln!(
-            "rustoot: warning: seccomp profile '{}' is not applied in proot fallback mode (guest syscalls reach proot's tracer); use the namespace engine (rooted/permissive kernel) for kernel-enforced filtering",
-            req.seccomp.as_str()
-        );
-    }
-
-    let fake_id = format!("{}:{}", req.user.uid, req.user.gid);
-    let args = engine_proot::build_proot_args(&ProotSpec {
-        rootfs: &req.rootfs_host,
-        guest_cwd: &req.guest_cwd,
-        guest_shell: &req.meta.shell,
-        fake_id: &fake_id,
-        argv: &req.argv,
-        binds: &req.binds,
-    });
-
-    let mut cmd = tokio::process::Command::new(&proot_bin);
-    cmd.args(&args)
-        .env_clear()
+    let mut cmd = std::process::Command::new(program);
+    cmd.env_clear()
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::inherit())
+        .current_dir(cwd_host);
+    if !argv.is_empty() {
+        cmd.arg0(&argv[0]);
+        cmd.args(&argv[1..]);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
     // Host-side environment the guest legitimately inherits beyond the
-    // curated set above (proxy settings, CA bundles for curl/apt).
+    // curated set (proxy settings for apt/curl inside the guest).
     for var in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "NO_PROXY"] {
         if let Ok(v) = std::env::var(var) {
             cmd.env(var, v);
         }
     }
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawning {} (proot fallback)", proot_bin.display()))?;
+    // Seccomp in the child (pre_exec): the BPF program is built in the
+    // parent; the closure only issues prctl+seccomp syscalls.
+    if !matches!(seccomp, SeccompProfileName::Off) {
+        let prog = crate::seccomp::build_program(seccomp)
+            .map_err(|e| anyhow::anyhow!("seccomp build failed: {e}"))?;
+        let strict = matches!(seccomp, SeccompProfileName::Strict);
+        let profile_name = seccomp.as_str().to_string();
+        // SAFETY: pre_exec runs in the forked child before exec. The
+        // closure captures only owned data (the BPF Vec) and performs
+        // syscalls plus one fd-2 write on the best-effort path.
+        unsafe {
+            cmd.pre_exec(move || {
+                let r = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                if r != 0 {
+                    let e = std::io::Error::last_os_error();
+                    if strict {
+                        return Err(e);
+                    }
+                    warn_fd2(&format!("rustoot: warning: PR_SET_NO_NEW_PRIVS failed ({e}); seccomp profile '{profile_name}' not applied\n"));
+                    return Ok(());
+                }
+                match seccompiler::apply_filter(&prog) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        if strict {
+                            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("seccomp install failed: {e}")))
+                        } else {
+                            warn_fd2(&format!("rustoot: warning: seccomp profile '{profile_name}' not applied: {e}\n"));
+                            Ok(())
+                        }
+                    }
+                }
+            });
+        }
+    }
 
-    // Signal forwarding: one tokio task per signal kind translates
-    // supervisor signals (Ctrl-C, SIGTERM, ...) to the proot child pid
-    // with the *same* signal number, preserving guest exit semantics.
+    let mut child = tokio::process::Command::from(cmd)
+        .spawn()
+        .with_context(|| format!("spawning {}", program.display()))?;
+
     #[cfg(unix)]
     let forward_handles: Vec<tokio::task::AbortHandle> = {
         let mut handles = Vec::new();
@@ -324,7 +318,7 @@ async fn run_proot(req: &RunRequest, env: &[(String, String)]) -> Result<i32> {
     #[cfg(not(unix))]
     let forward_handles: Vec<tokio::task::AbortHandle> = Vec::new();
 
-    let status = child.wait().await.context("waiting for proot child")?;
+    let status = child.wait().await.context("waiting for guest child")?;
     for h in &forward_handles {
         h.abort();
     }
@@ -347,3 +341,9 @@ async fn run_proot(req: &RunRequest, env: &[(String, String)]) -> Result<i32> {
     })
 }
 
+fn warn_fd2(msg: &str) {
+    unsafe {
+        let bytes = msg.as_bytes();
+        libc::write(libc::STDERR_FILENO, bytes.as_ptr() as *const libc::c_void, bytes.len());
+    }
+}

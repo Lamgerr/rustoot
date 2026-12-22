@@ -112,7 +112,7 @@ pub enum SnapshotAction {
 pub enum ConfigAction {
     /// Print the effective configuration.
     Show,
-    /// Set a key: seccomp_profile|keep_cache|force_proot|force_namespace|default_binds
+    /// Set a key: seccomp_profile|keep_cache|force_loader|force_namespace|default_binds
     Set {
         key: String,
         value: String,

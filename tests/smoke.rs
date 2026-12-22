@@ -105,10 +105,20 @@ fn install_list_path_snapshot_remove_lifecycle() {
     );
     assert!(out.status.success());
 
+    // Loader path: the synthetic /bin/hello is a script whose
+    // interpreter does not exist as an ELF in the fixture rootfs, so
+    // execution must fail cleanly in the loader (or namespace engine)
+    // — and must never involve proot.
+    let out = run(rustoot().arg(&dd).args(["run", "smokebox", "--", "/bin/hello"]));
+    assert!(!out.status.success(), "synthetic script must not execute");
+    let err_text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr)).to_lowercase();
+    assert!(!err_text.contains("proot"), "rustoot must not use proot: {err_text}");
+
     // doctor always runs and prints a report (exit code is host-dependent)
     let out = run(rustoot().arg(&dd).arg("doctor"));
     let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
     assert!(text.contains("capability probe"), "doctor output: {text}");
+    assert!(text.contains("LD_PRELOAD shim"), "doctor must report shim: {text}");
 
     // remove cleans up
     let out = run(rustoot().arg(&dd).args(["remove", "smokebox", "--yes"]));

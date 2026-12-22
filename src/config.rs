@@ -59,8 +59,9 @@ pub struct Config {
     pub default_binds: Vec<String>,
     /// Keep downloaded tarballs in the cache after install.
     pub keep_cache: bool,
-    /// Force the proot fallback engine even where namespaces are available.
-    pub force_proot: bool,
+    /// Force the userspace loader engine even where namespaces are available.
+    #[serde(default, alias = "force_proot")]
+    pub force_loader: bool,
     /// Fail hard instead of falling back when namespaces are unavailable.
     pub force_namespace: bool,
 }
@@ -71,7 +72,7 @@ impl Default for Config {
             seccomp_profile: SeccompProfileName::Default,
             default_binds: Vec::new(),
             keep_cache: true,
-            force_proot: false,
+            force_loader: false,
             force_namespace: false,
         }
     }
@@ -207,13 +208,13 @@ mod tests {
             seccomp_profile: SeccompProfileName::Strict,
             default_binds: vec!["/sdcard:/sdcard".into()],
             keep_cache: false,
-            force_proot: true,
+            force_loader: true,
             force_namespace: false,
         };
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.scope_profile_str(), "strict");
-        assert!(back.force_proot);
+        assert!(back.force_loader);
         assert!(!back.keep_cache);
     }
 }

@@ -49,14 +49,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cp target/aarch64-linux-android/release/rustoot rustoot-aarch64-linux-android
+          cp target/aarch64-linux-android/release/librustoot_shim.so rustoot_shim-aarch64.so
           VERSION="${GITHUB_REF_NAME}"
-          ASSET="rustoot-aarch64-linux-android"
-          ls -lh "$ASSET"
+          ls -lh rustoot-aarch64-linux-android rustoot_shim-aarch64.so
           if gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release upload "$VERSION" "$ASSET" --clobber
-            echo "Updated asset on existing release $VERSION"
+            gh release upload "$VERSION" rustoot-aarch64-linux-android rustoot_shim-aarch64.so --clobber
+            echo "Updated assets on existing release $VERSION"
           else
-            gh release create "$VERSION" "$ASSET" \
+            gh release create "$VERSION" rustoot-aarch64-linux-android rustoot_shim-aarch64.so \
               --target "$GITHUB_SHA" \
               --title "rustoot $VERSION" \
               --generate-notes
