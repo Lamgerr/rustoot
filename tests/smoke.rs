@@ -31,7 +31,9 @@ fn make_rootfs_archive(base: &Path) -> PathBuf {
             .unwrap();
     }
     std::fs::write(src.join("etc/motd"), "smoke rootfs\n").unwrap();
-    std::os::unix::fs::symlink("/bin/hello", src.join("bin/link")).ok();
+    // Relative target: an absolute guest symlink would dangle on the
+    // host and make tar's append_dir_all fail with NotFound.
+    std::os::unix::fs::symlink("hello", src.join("bin/link")).ok();
 
     let archive = base.join("rootfs.tar.gz");
     let f = std::fs::File::create(&archive).unwrap();
