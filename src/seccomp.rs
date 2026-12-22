@@ -213,7 +213,7 @@ pub fn default_allowlist() -> Vec<i64> {
 }
 
 fn strict_allowlist() -> Vec<i64> {
-    let v: Vec<i64> = vec![
+    let mut v: Vec<i64> = vec![
         libc::SYS_read,
         libc::SYS_write,
         libc::SYS_openat,
@@ -257,19 +257,28 @@ fn strict_allowlist() -> Vec<i64> {
     .into_iter()
     .map(|v| v as i64)
     .collect();
-    #[cfg(target_arch = "x86_64")]
-    {
-        v.push(libc::SYS_fork as i64);
-        v.push(libc::SYS_vfork as i64);
-        v.push(libc::SYS_arch_prctl as i64);
-        v.push(libc::SYS_dup2 as i64);
-    }
+    v.extend(x86_strict_extras());
     dedup_sorted(v)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn x86_strict_extras() -> Vec<i64> {
+    vec![
+        libc::SYS_fork as i64,
+        libc::SYS_vfork as i64,
+        libc::SYS_arch_prctl as i64,
+        libc::SYS_dup2 as i64,
+    ]
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn x86_strict_extras() -> Vec<i64> {
+    Vec::new()
 }
 
 /// Escape-class syscalls denied by the permissive profile.
 fn permissive_denylist() -> Vec<i64> {
-    let v: Vec<i64> = vec![
+    let mut v: Vec<i64> = vec![
         libc::SYS_mount,
         libc::SYS_umount2,
         libc::SYS_pivot_root,
@@ -289,15 +298,27 @@ fn permissive_denylist() -> Vec<i64> {
     .into_iter()
     .map(|v| v as i64)
     .collect();
-    #[cfg(target_arch = "x86_64")]
-    {
-        v.push(libc::SYS_iopl as i64);
-        v.push(libc::SYS_ioperm as i64);
-        v.push(libc::SYS_create_module as i64);
-        v.push(libc::SYS_get_kernel_syms as i64);
-        v.push(libc::SYS_modify_ldt as i64);
-    }
+    v.extend(x86_denylist_extras());
     dedup_sorted(v)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn x86_denylist_extras() -> Vec<i64> {
+    // create_module (174) / get_kernel_syms (177) were dropped from
+    // modern glibc headers; literal x86_64 numbers keep the denylist
+    // complete without depending on removed libc constants.
+    vec![
+        libc::SYS_iopl as i64,
+        libc::SYS_ioperm as i64,
+        174,
+        177,
+        libc::SYS_modify_ldt as i64,
+    ]
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn x86_denylist_extras() -> Vec<i64> {
+    Vec::new()
 }
 
 pub fn build_program(profile: &SeccompProfileName) -> Result<BpfProgram, RustootError> {

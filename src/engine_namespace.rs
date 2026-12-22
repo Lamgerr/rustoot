@@ -491,11 +491,14 @@ fn bring_loopback_up() {
         }
         let mut req: IfreqFlags = std::mem::zeroed();
         req.name[..2].copy_from_slice(b"lo");
-        let get = libc::SIOCGIFFLAGS as libc::c_int;
-        let set = libc::SIOCSIFFLAGS as libc::c_int;
-        if libc::ioctl(fd, get, &mut req as *mut IfreqFlags) == 0 {
+        // libc::ioctl's request type differs (u64 on glibc, c_int on
+        // Bionic); syscall(SYS_ioctl, ..) with a c_ulong request is
+        // uniform across both. SIOCGIFFLAGS/SIOCSIFFLAGS fit easily.
+        let get = libc::SIOCGIFFLAGS as libc::c_ulong;
+        let set = libc::SIOCSIFFLAGS as libc::c_ulong;
+        if libc::syscall(libc::SYS_ioctl, fd, get, &mut req as *mut IfreqFlags) == 0 {
             req.flags |= (libc::IFF_UP | libc::IFF_RUNNING) as u16;
-            let _ = libc::ioctl(fd, set, &req as *const IfreqFlags);
+            let _ = libc::syscall(libc::SYS_ioctl, fd, set, &req as *const IfreqFlags);
         }
         libc::close(fd);
     }
