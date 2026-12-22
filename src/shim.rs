@@ -21,11 +21,19 @@
 //!  - /proc, /dev, /sys and /sdcard//storage/ pass through to the
 //!    host (kernel microscopes + shared storage look identical).
 
+#![no_std]
 #![allow(clippy::missing_safety_doc)]
 
-use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int, c_ulong, c_void};
-use std::sync::OnceLock;
+extern crate alloc;
+
+use alloc::ffi::{CStr, CString};
+use alloc::{format, vec};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use core::os::raw::{c_char, c_int, c_ulong, c_void};
+use core::ptr;
 
 type ModeT = u32;
 
@@ -33,44 +41,78 @@ type ModeT = u32;
 // environment accessors (read once)
 // ---------------------------------------------------------------------------
 
+/// Read an environment variable without std (libc getenv).
+fn env_get(key: &str) -> Option<String> {
+    let ck = CString::new(key).ok()?;
+    let v = unsafe { libc::getenv(ck.as_ptr()) };
+    if v.is_null() {
+        return None;
+    }
+    Some(unsafe { CStr::from_ptr(v) }.to_string_lossy().into_owned())
+}
+
+/// Minimal spin-once string cell (core has no OnceLock).
+struct OnceString {
+    state: AtomicU8, // 0 uninit, 1 initializing, 2 ready
+    value: core::cell::UnsafeCell<Option<String>>,
+}
+
+impl OnceString {
+    const fn new() -> Self {
+        Self { state: AtomicU8::new(0), value: core::cell::UnsafeCell::new(None) }
+    }
+    fn get_or_init(&self, init: impl FnOnce() -> String) -> &str {
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                2 => {
+                    return unsafe { (*self.value.get()).as_deref().unwrap_or("") };
+                }
+                0 => {
+                    if self.state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                        let v = init();
+                        unsafe { *self.value.get() = Some(v) };
+                        self.state.store(2, Ordering::Release);
+                        return unsafe { (*self.value.get()).as_deref().unwrap_or("") };
+                    }
+                }
+                _ => core::hint::spin_loop(),
+            }
+        }
+    }
+}
+
+// SAFETY: value is written exactly once before the Release store of
+// state=2 and only read afterwards.
+unsafe impl Sync for OnceString {}
+
 fn rootfs() -> &'static str {
-    static V: OnceLock<String> = OnceLock::new();
-    V.get_or_init(|| {
-        std::env::var("RUSTOOT_ROOTFS").unwrap_or_default()
-    })
+    static V: OnceString = OnceString::new();
+    V.get_or_init(|| env_get("RUSTOOT_ROOTFS").unwrap_or_default())
 }
 
 fn host_home() -> &'static str {
-    static V: OnceLock<String> = OnceLock::new();
-    V.get_or_init(|| std::env::var("RUSTOOT_HOST_HOME").unwrap_or_default())
+    static V: OnceString = OnceString::new();
+    V.get_or_init(|| env_get("RUSTOOT_HOST_HOME").unwrap_or_default())
 }
 
 fn guest_uid() -> u32 {
-    static V: OnceLock<u32> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("RUSTOOT_GUEST_UID").ok().and_then(|s| s.parse().ok()).unwrap_or(0))
+    static V: OnceString = OnceString::new();
+    V.get_or_init(|| env_get("RUSTOOT_GUEST_UID").unwrap_or_else(|| "0".to_string()))
+        .parse()
+        .unwrap_or(0)
 }
 
 fn guest_gid() -> u32 {
-    static V: OnceLock<u32> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("RUSTOOT_GUEST_GID").ok().and_then(|s| s.parse().ok()).unwrap_or(0))
+    static V: OnceString = OnceString::new();
+    V.get_or_init(|| env_get("RUSTOOT_GUEST_GID").unwrap_or_else(|| "0".to_string()))
+        .parse()
+        .unwrap_or(0)
 }
 
 fn guest_shell() -> &'static str {
-    static V: OnceLock<String> = OnceLock::new();
-    V.get_or_init(|| std::env::var("RUSTOOT_GUEST_SHELL").unwrap_or_else(|_| "/bin/sh".into()))
+    static V: OnceString = OnceString::new();
+    V.get_or_init(|| env_get("RUSTOOT_GUEST_SHELL").unwrap_or_else(|| "/bin/sh".to_string()))
 }
-
-fn guest_cwd_initial() -> &'static str {
-    static V: OnceLock<String> = OnceLock::new();
-    V.get_or_init(|| {
-        let c = std::env::var("RUSTOOT_GUEST_CWD").unwrap_or_else(|_| "/".into());
-        normalize_guest(&c, "/")
-    })
-}
-
-// ---------------------------------------------------------------------------
-// path translation
-// ---------------------------------------------------------------------------
 
 /// Normalize a guest path (already absolute) collapsing `.`/`..`,
 /// clamping at the guest root — a guest can never name a host path
@@ -93,19 +135,18 @@ fn normalize_guest(path: &str, _cwd: &str) -> String {
     }
 }
 
-thread_local! {
-    static LOGICAL_CWD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
 fn logical_cwd() -> String {
-    LOGICAL_CWD.with(|c| {
-        c.borrow().clone().unwrap_or_else(|| guest_cwd_initial().to_string())
-    })
+    // Environment-backed (no TLS in no_std): chdir updates it via
+    // setenv, exec'd children inherit it. Multithreaded guests share
+    // one cwd per process on Linux anyway (FS-level), so env is the
+    // faithful model here.
+    match env_get("RUSTOOT_GUEST_CWD") {
+        Some(c) if !c.is_empty() => normalize_guest(&c, "/"),
+        _ => "/".to_string(),
+    }
 }
 
 fn set_logical_cwd(g: &str) {
-    LOGICAL_CWD.with(|c| *c.borrow_mut() = Some(g.to_string()));
-    // Keep children (exec'd guests) consistent through the environment.
     unsafe {
         let k = CString::new("RUSTOOT_GUEST_CWD").unwrap();
         let v = CString::new(g).unwrap();
@@ -219,30 +260,62 @@ fn cstr(path: *const c_char) -> Option<String> {
 // real-symbol resolution (RTLD_NEXT)
 // ---------------------------------------------------------------------------
 
-thread_local! {
-    static SYM_CACHE: std::cell::RefCell<std::collections::HashMap<String, usize>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+static SYM_LOCK: AtomicBool = AtomicBool::new(false);
+static mut SYM_SLOTS: [(u64, usize); 64] = [(0, 0); 64];
+
+fn sym_hash(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+fn spin_lock() {
+    while SYM_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+fn spin_unlock() {
+    SYM_LOCK.store(false, Ordering::Release);
 }
 
 fn real_symbol(name: &str) -> usize {
-    if let Some(p) = SYM_CACHE.with(|c| c.borrow().get(name).copied()) {
-        return p;
+    let hash = sym_hash(name);
+    unsafe {
+        spin_lock();
+        for slot in SYM_SLOTS.iter() {
+            if slot.0 == hash && slot.1 != 0 {
+                let p = slot.1;
+                spin_unlock();
+                return p;
+            }
+        }
+        let cname = CString::new(name).unwrap();
+        // dlsym is in libc itself; RTLD_NEXT asks for the next
+        // definition after this preload (the guest libc's symbol).
+        let p = libc::dlsym(libc::RTLD_NEXT, cname.as_ptr()) as usize;
+        for slot in SYM_SLOTS.iter_mut() {
+            if slot.1 == 0 {
+                *slot = (hash, p);
+                break;
+            }
+        }
+        spin_unlock();
+        p
     }
-    let cname = CString::new(name).unwrap();
-    // dlsym is in libc itself; RTLD_NEXT asks for the next definition
-    // after this preload library (i.e. the guest libc's own symbol).
-    let p = unsafe { libc::dlsym(libc::RTLD_NEXT, cname.as_ptr()) } as usize;
-    SYM_CACHE.with(|c| {
-        c.borrow_mut().insert(name.to_string(), p);
-    });
-    p
 }
 
 macro_rules! real_fn {
     ($name:literal, $ty:ty) => {{
         let p = real_symbol($name);
         if p == 0 {
-            std::ptr::null::<c_void>() as *const $ty
+            core::ptr::null::<c_void>() as *const $ty
         } else {
             p as *const $ty
         }
@@ -265,7 +338,7 @@ fn real_readlink_str(link: &str) -> Option<String> {
 }
 
 fn last_errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    unsafe { *libc::__errno_location() }
 }
 
 fn set_errno(e: i32) {
@@ -322,12 +395,12 @@ type FopenReal = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_vo
 
 #[no_mangle]
 pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut c_void {
-    let Some(p) = cstr(path) else { return std::ptr::null_mut() };
+    let Some(p) = cstr(path) else { return core::ptr::null_mut() };
     let h = translated(&p, libc::AT_FDCWD);
     let real = real_fn!("fopen", FopenReal);
     if real.is_null() {
         set_errno(libc::ENOSYS);
-        return std::ptr::null_mut();
+        return core::ptr::null_mut();
     }
     (*real)(h.as_ptr(), mode)
 }
@@ -579,7 +652,7 @@ fn guestify_link_result(host_result: &str, buf: *mut c_char, bufsiz: usize) -> i
     let bytes = g.as_bytes();
     let n = bytes.len().min(bufsiz);
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, n);
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, n);
     }
     n as isize
 }
@@ -619,10 +692,10 @@ type OpendirReal = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 
 #[no_mangle]
 pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut c_void {
-    let Some(p) = cstr(path) else { return std::ptr::null_mut() };
+    let Some(p) = cstr(path) else { return core::ptr::null_mut() };
     let h = translated(&p, libc::AT_FDCWD);
     let real = real_fn!("opendir", OpendirReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return std::ptr::null_mut(); }
+    if real.is_null() { set_errno(libc::ENOSYS); return core::ptr::null_mut(); }
     (*real)(h.as_ptr())
 }
 
@@ -658,20 +731,20 @@ pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
             let mut tmp = vec![0u8; 4096];
             let r = (*real)(tmp.as_mut_ptr() as *mut c_char, tmp.len());
             if !r.is_null() {
-                let host = String::from_utf8_lossy(&tmp[..std::ffi::CStr::from_ptr(r).to_bytes().len()]).into_owned();
+                let host = String::from_utf8_lossy(&tmp[..CStr::from_ptr(r).to_bytes().len()]).into_owned();
                 let guest = guestify(&host);
                 let alloc = CString::new(guest).unwrap();
                 return alloc.into_raw() as *mut c_char;
             }
         }
-        return std::ptr::null_mut();
+        return core::ptr::null_mut();
     }
     if size <= bytes.len() {
         set_errno(libc::ERANGE);
-        return std::ptr::null_mut();
+        return core::ptr::null_mut();
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len());
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len());
         *buf.add(bytes.len()) = 0;
     }
     buf
@@ -759,7 +832,7 @@ unsafe fn execve_translated(
     // sanitized envp (sudo-style env clearing must not drop the shim).
     for key in ["LD_PRELOAD", "LD_LIBRARY_PATH", "RUSTOOT_ROOTFS", "RUSTOOT_GUEST_CWD", "RUSTOOT_GUEST_UID", "RUSTOOT_GUEST_GID", "RUSTOOT_HOST_HOME"] {
         if !env_owned.iter().any(|e| e.to_string_lossy().starts_with(&format!("{key}="))) {
-            if let Ok(v) = std::env::var(key) {
+            if let Some(v) = env_get(key) {
                 env_owned.push(CString::new(format!("{key}={v}")).unwrap());
             }
         }
@@ -809,8 +882,8 @@ unsafe fn execve_translated(
         for a in argv_owned.iter().skip(1) {
             new_argv.push(a.clone());
         }
-        let argv_ptrs: Vec<*const c_char> = new_argv.iter().map(|c| c.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
-        let env_ptrs: Vec<*const c_char> = env_owned.iter().map(|c| c.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
+        let argv_ptrs: Vec<*const c_char> = new_argv.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
+        let env_ptrs: Vec<*const c_char> = env_owned.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
         return (*real)(CString::new(interp_bin.2).unwrap().as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
     }
 
@@ -818,8 +891,8 @@ unsafe fn execve_translated(
     // pointers valid for the call (execve does not return on success).
     let prog_c = CString::new(host_path).unwrap();
     let _ = root;
-    let argv_ptrs: Vec<*const c_char> = argv_owned.iter().map(|c| c.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
-    let env_ptrs: Vec<*const c_char> = env_owned.iter().map(|c| c.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
+    let argv_ptrs: Vec<*const c_char> = argv_owned.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
+    let env_ptrs: Vec<*const c_char> = env_owned.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
     (*real)(prog_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr())
 }
 
@@ -841,7 +914,7 @@ fn resolve_in_guest_path(prog: &str) -> Option<String> {
         }
         return None;
     }
-    let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+    let path_env = env_get("PATH").unwrap_or_else(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string());
     for dir in path_env.split(':').filter(|d| !d.is_empty()) {
         let cand = format!("{}/{prog}", dir.trim_end_matches('/'));
         let g = guest_abs(&cand, libc::AT_FDCWD);
@@ -906,12 +979,12 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
     let real = real_fn!("dlopen", DlopenReal);
     if real.is_null() {
         set_errno(libc::ENOSYS);
-        return std::ptr::null_mut();
+        return core::ptr::null_mut();
     }
     if filename.is_null() {
-        return (*real)(std::ptr::null(), flags);
+        return (*real)(core::ptr::null(), flags);
     }
-    let Some(p) = cstr(filename) else { return std::ptr::null_mut() };
+    let Some(p) = cstr(filename) else { return core::ptr::null_mut() };
     if !p.contains('/') {
         // Bare soname: guest ld.so searches LD_LIBRARY_PATH (host dirs
         // prepared by rustoot) — correct as-is.
@@ -1047,7 +1120,7 @@ pub unsafe extern "C" fn getpwuid(uid: u32) -> *mut c_void {
     }
     type R = unsafe extern "C" fn(u32) -> *mut c_void;
     let real = real_fn!("getpwuid", R);
-    if real.is_null() { return std::ptr::null_mut(); }
+    if real.is_null() { return core::ptr::null_mut(); }
     (*real)(uid)
 }
 
