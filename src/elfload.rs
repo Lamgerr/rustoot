@@ -694,7 +694,10 @@ mod tests {
         let plan = plan(&rootfs, &["prog".to_string(), "arg1".to_string()], "/").unwrap();
         assert!(matches!(plan.kind, PlanKind::Dynamic { .. }));
         assert_eq!(plan.argv[0], "/bin/prog");
-        assert!(plan.argv[1].ends_with("bin/prog"));
+        // argv[1] is the per-distro argv0 symlink (basename prog).
+        assert!(plan.argv[1].ends_with("prog"), "argv1={}", plan.argv[1]);
+        let link_target = std::fs::read_link(&plan.argv[1]).unwrap();
+        assert!(link_target.to_string_lossy().ends_with("bin/prog"));
         assert_eq!(plan.argv[2], "arg1");
         let _ = std::fs::remove_dir_all(&base);
     }
