@@ -26,13 +26,13 @@
 
 extern crate alloc;
 
-use alloc::ffi::{CStr, CString};
+use alloc::ffi::CString;
 use alloc::{format, vec};
+use core::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use core::os::raw::{c_char, c_int, c_ulong, c_void};
 use core::ptr;
 
 type ModeT = u32;
