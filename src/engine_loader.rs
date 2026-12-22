@@ -62,10 +62,12 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
         PlanKind::Dynamic { .. } | PlanKind::Script { .. } => {
             let shim = elfload::find_shim().ok_or_else(|| anyhow::anyhow!(shim_required_error()))?;
             cmd_env.push(("LD_PRELOAD".into(), shim.display().to_string()));
-            // Guest libc identity for handle-scoped dlsym in the shim.
-            let libc_path = guest_libc_path(&plan);
-            if let Some(p) = libc_path {
-                cmd_env.push(("RUSTOOT_GUEST_LIBC_PATH".into(), p.display().to_string()));
+            // Guest libc SONAME for handle-scoped dlsym in the shim.
+            // Soname (not path): dlopen must dedup against the already
+            // loaded guest libc - a path-based dlopen can map a second,
+            // uninitialized copy (musl dies on first call into it).
+            if let Some(soname) = guest_libc_soname(&plan) {
+                cmd_env.push(("RUSTOOT_GUEST_LIBC_PATH".into(), soname));
             }
             let mut lib_dirs: Vec<PathBuf> = plan.lib_dirs_host.clone();
             if let PlanKind::Dynamic { resolved_libs, .. } = &plan.kind {
@@ -95,10 +97,10 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
 }
 
 
-/// Host path of the guest libc (for shim handle-scoped dlsym):
+/// Soname of the guest libc (for shim handle-scoped dlsym):
 /// the resolved libc from DT_NEEDED, else the interpreter itself
-/// (musl's ld.so *is* its libc).
-fn guest_libc_path(plan: &crate::elfload::ExecPlan) -> Option<PathBuf> {
+/// (musl's ld.so *is* its libc; its soname is libc.musl-*).
+fn guest_libc_soname(plan: &crate::elfload::ExecPlan) -> Option<String> {
     let is_libc = |p: &PathBuf| {
         let n = p
             .file_name()
@@ -106,14 +108,19 @@ fn guest_libc_path(plan: &crate::elfload::ExecPlan) -> Option<PathBuf> {
             .unwrap_or_default();
         n.starts_with("libc.musl") || n == "libc.so.6" || n.starts_with("libc-")
     };
+    let base = |p: &PathBuf| {
+        p.file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    };
     if let PlanKind::Dynamic { resolved_libs, interp_host, .. } = &plan.kind {
         if let Some(lib) = resolved_libs.iter().find(|p| is_libc(p)) {
-            return Some(lib.clone());
+            return Some(base(lib));
         }
-        return Some(interp_host.clone());
+        return Some(base(interp_host));
     }
     if let PlanKind::Script { interp_host, .. } = &plan.kind {
-        return Some(interp_host.clone());
+        return Some(base(interp_host));
     }
     None
 }
