@@ -461,6 +461,48 @@ fn spin_unlock() {
     SYM_LOCK.store(false, Ordering::Release);
 }
 
+/// Address of one of our own exports, to detect RTLD_NEXT returning
+/// ourselves (observed with musl + PLT callers: the first real call
+/// then recurses/crashes instead of reaching the guest libc).
+fn own_symbol_addr(name: &str) -> usize {
+    match name {
+        "open" => open as *const () as usize,
+        "openat" => openat as *const () as usize,
+        "readlink" => readlink as *const () as usize,
+        "dlopen" => dlopen as *const () as usize,
+        "stat" => stat as *const () as usize,
+        "execve" => execve as *const () as usize,
+        _ => 0,
+    }
+}
+
+static LIBC_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+/// dlopen() of the guest libc via one guarded RTLD_NEXT lookup.
+/// The loader passes the host path in RUSTOOT_GUEST_LIBC_PATH.
+fn guest_libc_handle() -> usize {
+    let cached = LIBC_HANDLE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    type DlopenF = unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void;
+    let cname = CString::new("dlopen").unwrap();
+    let raw = unsafe { libc::dlsym(libc::RTLD_NEXT, cname.as_ptr()) } as usize;
+    if raw == 0 || raw == own_symbol_addr("dlopen") {
+        dbg("guest_libc_handle: RTLD_NEXT dlopen unusable");
+        return 0;
+    }
+    let real_dlopen: DlopenF = unsafe { core::mem::transmute(raw) };
+    let path = env_get("RUSTOOT_GUEST_LIBC_PATH").unwrap_or_else(|| "libc.so.6".to_string());
+    let cpath = CString::new(path.clone()).unwrap();
+    let handle = unsafe { real_dlopen(cpath.as_ptr(), libc::RTLD_NOW) } as usize;
+    dbg(&format!("guest_libc_handle {path} -> {handle:#x}"));
+    if handle != 0 {
+        LIBC_HANDLE.store(handle, Ordering::Relaxed);
+    }
+    handle
+}
+
 fn real_symbol(name: &str) -> usize {
     dbg(&format!("real_symbol enter {name}"));
     let hash = sym_hash(name);
@@ -474,11 +516,22 @@ fn real_symbol(name: &str) -> usize {
             }
         }
         let cname = CString::new(name).unwrap();
-        // dlsym is in libc itself; RTLD_NEXT asks for the next
-        // definition after this preload (the guest libc's symbol).
-        dbg(&format!("real_symbol dlsym RTLD_NEXT {name}"));
-        let p = libc::dlsym(libc::RTLD_NEXT, cname.as_ptr()) as usize;
-        dbg(&format!("real_symbol dlsym {name} -> {p:#x}"));
+        let own = own_symbol_addr(name);
+        let mut p = 0usize;
+        // Prefer handle-scoped dlsym on the guest libc: unambiguous,
+        // immune to RTLD_NEXT caller-detection quirks.
+        let handle = guest_libc_handle();
+        if handle != 0 {
+            p = libc::dlsym(handle as *mut c_void, cname.as_ptr()) as usize;
+            dbg(&format!("real_symbol handle-dlsym {name} -> {p:#x}"));
+        }
+        if p == 0 || p == own {
+            let q = libc::dlsym(libc::RTLD_NEXT, cname.as_ptr()) as usize;
+            dbg(&format!("real_symbol RTLD_NEXT {name} -> {q:#x} (own={own:#x})"));
+            if q != 0 && q != own {
+                p = q;
+            }
+        }
         for slot in SYM_SLOTS.iter_mut() {
             if slot.1 == 0 {
                 *slot = (hash, p);

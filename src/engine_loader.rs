@@ -62,6 +62,11 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
         PlanKind::Dynamic { .. } | PlanKind::Script { .. } => {
             let shim = elfload::find_shim().ok_or_else(|| anyhow::anyhow!(shim_required_error()))?;
             cmd_env.push(("LD_PRELOAD".into(), shim.display().to_string()));
+            // Guest libc identity for handle-scoped dlsym in the shim.
+            let libc_path = guest_libc_path(&plan);
+            if let Some(p) = libc_path {
+                cmd_env.push(("RUSTOOT_GUEST_LIBC_PATH".into(), p.display().to_string()));
+            }
             let mut lib_dirs: Vec<PathBuf> = plan.lib_dirs_host.clone();
             if let PlanKind::Dynamic { resolved_libs, .. } = &plan.kind {
                 for lib in resolved_libs {
@@ -87,6 +92,27 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
     let _ = std::fs::create_dir_all(&cwd_host);
 
     crate::engine::spawn_supervised(&plan.host_program, &plan.argv, &cmd_env, &cwd_host, &req.seccomp).await
+}
+
+
+/// Host path of the guest libc (for shim handle-scoped dlsym):
+/// the resolved libc from DT_NEEDED, else the interpreter itself
+/// (musl's ld.so *is* its libc).
+fn guest_libc_path(plan: &crate::elfload::ExecPlan) -> Option<PathBuf> {
+    let is_libc = |p: &PathBuf| {
+        let n = p.file_name()?.to_string_lossy().to_string();
+        n.starts_with("libc.musl") || n == "libc.so.6" || n.starts_with("libc-")
+    };
+    if let PlanKind::Dynamic { resolved_libs, interp_host, .. } = &plan.kind {
+        if let Some(lib) = resolved_libs.iter().find(|p| is_libc(p)) {
+            return Some(lib.clone());
+        }
+        return Some(interp_host.clone());
+    }
+    if let PlanKind::Script { interp_host, .. } = &plan.kind {
+        return Some(interp_host.clone());
+    }
+    None
 }
 
 fn remove_keys(env: &mut Vec<(String, String)>, keys: &[&str]) {
