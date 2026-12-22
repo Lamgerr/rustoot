@@ -40,7 +40,7 @@ jobs:
           CXX_aarch64_linux_android: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++
           AR_aarch64_linux_android: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
-        run: cargo build --release --locked --target aarch64-linux-android
+        run: cargo build --release --workspace --locked --target aarch64-linux-android
       # Direct GitHub Release on tags (no artifact uploads):
       #   git tag v0.2.0 && git push origin v0.2.0
       - name: publish github release (tags only)

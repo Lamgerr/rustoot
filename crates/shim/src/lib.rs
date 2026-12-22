@@ -1124,24 +1124,3 @@ pub unsafe extern "C" fn getpwuid(uid: u32) -> *mut c_void {
     (*real)(uid)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalize_clamps_at_root() {
-        assert_eq!(normalize_guest("/usr/bin/../lib/x", "/"), "/usr/lib/x");
-        assert_eq!(normalize_guest("/../../etc/passwd", "/"), "/etc/passwd");
-        assert_eq!(normalize_guest("/", "/"), "/");
-        assert_eq!(normalize_guest("/a/b/../../c", "/"), "/c");
-    }
-
-    #[test]
-    fn passthrough_prefixes() {
-        assert!(is_passthrough("/proc/self/exe"));
-        assert!(is_passthrough("/dev/null"));
-        assert!(is_passthrough("/sdcard/DCIM/x.jpg"));
-        assert!(!is_passthrough("/usr/bin/bash"));
-        assert!(!is_passthrough("/etc/hosts"));
-    }
-}

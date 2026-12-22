@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/shim"]
+default-members = ["."]
+
 [package]
 name = "rustoot"
 version = "0.3.0"
@@ -6,11 +10,6 @@ description = "Hybrid-kernel rootless Linux environment engine for Android (Term
 license = "MIT"
 readme = "README.md"
 rust-version = "1.85"
-
-[lib]
-name = "rustoot_shim"
-path = "src/shim.rs"
-crate-type = ["cdylib"]
 
 [dependencies]
 anyhow = "1"
