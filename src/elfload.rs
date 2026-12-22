@@ -312,7 +312,15 @@ fn plan_guest(rootfs: &Path, guest_prog: &str, argv: &[String]) -> Result<ExecPl
                     guest_lib_dirs().join(", ")
                 );
             }
-            let mut new_argv: Vec<String> = vec![guest_prog.to_string(), host_prog.display().to_string()];
+            // ld.so sets the program's argv0 from the FILE argument we
+            // pass it, ignoring execve's argv0. Multi-call binaries
+            // (busybox) dispatch on argv0's basename, so pass a
+            // per-distro symlink whose basename is the guest program
+            // name: .argv0/<basename> -> resolved binary. The kernel
+            // follows it host-side to the real file; ld.so opens it
+            // the same way and the guest sees the right argv0.
+            let file_arg = argv0_symlink(rootfs, guest_prog, &host_prog);
+            let mut new_argv: Vec<String> = vec![guest_prog.to_string(), file_arg.display().to_string()];
             new_argv.extend(argv.iter().skip(1).cloned());
             Ok(ExecPlan {
                 kind: PlanKind::Dynamic {
@@ -326,6 +334,30 @@ fn plan_guest(rootfs: &Path, guest_prog: &str, argv: &[String]) -> Result<ExecPl
                 lib_dirs_host: dirs_host,
             })
         }
+    }
+}
+
+
+/// Per-distro argv0 symlink (see plan_guest). Falls back to the real
+/// host path when the symlink cannot be created.
+fn argv0_symlink(rootfs: &Path, guest_prog: &str, host_prog: &Path) -> PathBuf {
+    let base = guest_prog.rsplit('/').next().unwrap_or("prog");
+    let Some(dist) = rootfs.parent() else {
+        return host_prog.to_path_buf();
+    };
+    let dir = dist.join(".argv0");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return host_prog.to_path_buf();
+    }
+    let link = dir.join(base);
+    let current = std::fs::read_link(&link).ok();
+    if current.as_deref() == Some(host_prog) {
+        return link;
+    }
+    let _ = std::fs::remove_file(&link);
+    match std::os::unix::fs::symlink(host_prog, &link) {
+        Ok(()) => link,
+        Err(_) => host_prog.to_path_buf(),
     }
 }
 
