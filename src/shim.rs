@@ -202,6 +202,12 @@ fn guestify(host_path: &str) -> String {
     host_path.to_string()
 }
 
+fn translated(path: &str, dirfd: i32) -> CString {
+    let g = guest_abs(path, dirfd);
+    let h = to_host(&g);
+    CString::new(h).unwrap_or_else(|_| CString::new(path).unwrap())
+}
+
 fn cstr(path: *const c_char) -> Option<String> {
     if path.is_null() {
         return None;
@@ -215,7 +221,7 @@ fn cstr(path: *const c_char) -> Option<String> {
 
 thread_local! {
     static SYM_CACHE: std::cell::RefCell<std::collections::HashMap<String, usize>> =
-        const { std::cell::RefCell::new(std::collections::HashMap::new()) };
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 fn real_symbol(name: &str) -> usize {
