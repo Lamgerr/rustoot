@@ -545,7 +545,9 @@ mod tests {
         };
         let elf = synthetic_elf(Some(interp), &[]);
         std::fs::write(rootfs.join("bin/prog"), &elf).unwrap();
-        std::fs::write(rootfs.join(interp.trim_start_matches('/')), &elf).unwrap();
+        let interp_host = rootfs.join(interp.trim_start_matches('/'));
+        std::fs::create_dir_all(interp_host.parent().unwrap()).unwrap();
+        std::fs::write(&interp_host, &elf).unwrap();
         let plan = plan(&rootfs, &["prog".to_string(), "arg1".to_string()], "/").unwrap();
         assert!(matches!(plan.kind, PlanKind::Dynamic { .. }));
         assert_eq!(plan.argv[0], "/bin/prog");
