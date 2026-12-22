@@ -502,20 +502,59 @@ macro_rules! real_fn {
 }
 
 fn real_readlink_str(link: &str) -> Option<String> {
-    type F = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> isize;
-    let f = real_fn!("readlink", F);
-    if f.is_null() {
-        return None;
-    }
+    // Raw syscall: bypasses both PLT interposition (our own readlink
+    // export) and any RTLD_NEXT resolution surprises in the guest ld.so.
     dbg(&format!("real_readlink_str call {link}"));
     let cpath = CString::new(link).ok()?;
     let mut buf = vec![0u8; 4096];
-    let n = unsafe { (*f)(cpath.as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    let n = unsafe {
+        libc::syscall(
+            libc::SYS_readlinkat as libc::c_long,
+            libc::AT_FDCWD,
+            cpath.as_ptr(),
+            buf.as_mut_ptr() as *mut c_char,
+            buf.len(),
+        )
+    };
     dbg(&format!("real_readlink_str -> {n}"));
     if n < 0 {
         return None;
     }
     Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+/// Raw-syscall openat for internal shim use (read_head).
+fn raw_openat(path: &str, flags: c_int) -> c_int {
+    let cpath = match CString::new(path) {
+        Ok(c) => c,
+        Err(_) => return -1,
+    };
+    unsafe {
+        libc::syscall(
+            libc::SYS_openat as libc::c_long,
+            libc::AT_FDCWD,
+            cpath.as_ptr(),
+            flags,
+            0o644,
+        )
+    } as c_int
+}
+
+/// Raw-syscall faccessat for internal shim use (PATH resolution).
+fn raw_access(path: &str, mode: c_int) -> bool {
+    let cpath = match CString::new(path) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    unsafe {
+        libc::syscall(
+            libc::SYS_faccessat as libc::c_long,
+            libc::AT_FDCWD,
+            cpath.as_ptr(),
+            mode,
+            0,
+        )
+    } == 0
 }
 
 fn last_errno() -> i32 {
@@ -953,13 +992,7 @@ pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
 type ExecveReal = unsafe extern "C" fn(*const c_char, *const *const c_char, *const *const c_char) -> c_int;
 
 unsafe fn read_head(host_path: &str, n: usize) -> Option<Vec<u8>> {
-    type R = unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int;
-    let real = real_fn!("open", R);
-    if real.is_null() {
-        return None;
-    }
-    let c = CString::new(host_path).ok()?;
-    let fd = (*real)(c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC, 0);
+    let fd = raw_openat(host_path, libc::O_RDONLY | libc::O_CLOEXEC);
     if fd < 0 {
         return None;
     }
@@ -1104,8 +1137,7 @@ fn resolve_in_guest_path(prog: &str) -> Option<String> {
     if prog.contains('/') {
         let g = guest_abs(prog, libc::AT_FDCWD);
         let h = to_host(&g);
-        let c = CString::new(h).ok()?;
-        if unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0 {
+        if raw_access(&h, libc::X_OK) {
             return Some(g);
         }
         return None;
@@ -1115,10 +1147,8 @@ fn resolve_in_guest_path(prog: &str) -> Option<String> {
         let cand = format!("{}/{prog}", dir.trim_end_matches('/'));
         let g = guest_abs(&cand, libc::AT_FDCWD);
         let h = to_host(&g);
-        if let Ok(c) = CString::new(h) {
-            if unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0 {
-                return Some(g);
-            }
+        if raw_access(&h, libc::X_OK) {
+            return Some(g);
         }
     }
     None
