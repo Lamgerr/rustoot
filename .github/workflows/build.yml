@@ -3,6 +3,7 @@ name: build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -30,10 +31,15 @@ jobs:
         run: cargo build --release --locked
       - name: smoke doctor
         run: ./target/release/rustoot doctor || true
+      # continue-on-error: artifact storage quota is account-wide and
+      # recalculates every 6-12h; a full quota must not redden CI.
+      # Tagged releases (below) carry the binaries as release assets.
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: rustoot-x86_64-linux
           path: target/release/rustoot
+          retention-days: 7
 
   build-android:
     name: build (aarch64 android release)
@@ -56,6 +62,29 @@ jobs:
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
         run: cargo build --release --locked --target aarch64-linux-android
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: rustoot-aarch64-linux-android
           path: target/aarch64-linux-android/release/rustoot
+          retention-days: 7
+
+  release:
+    name: github release (tags)
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux, build-android]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: rustoot-*
+          merge-multiple: true
+      - name: attach binaries to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            rustoot-x86_64-linux
+            rustoot-aarch64-linux-android
+          generate_release_notes: true
