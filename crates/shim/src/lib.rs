@@ -37,6 +37,73 @@ use core::ptr;
 
 type ModeT = u32;
 
+// --- no_std runtime glue --------------------------------------------------
+// Bionic exposes errno via __errno(); glibc via __errno_location().
+#[cfg(target_os = "android")]
+fn errno_ptr() -> *mut c_int {
+    unsafe { libc::__errno() }
+}
+#[cfg(not(target_os = "android"))]
+fn errno_ptr() -> *mut c_int {
+    unsafe { libc::__errno_location() }
+}
+
+#[panic_handler]
+fn shim_panic(_info: &core::panic::PanicInfo) -> ! {
+    unsafe { libc::abort() }
+}
+
+struct LibcAlloc;
+
+unsafe impl core::alloc::GlobalAlloc for LibcAlloc {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        let size = layout.size().max(1);
+        if layout.align() <= 16 {
+            libc::malloc(size) as *mut u8
+        } else {
+            let mut ptr: *mut libc::c_void = core::ptr::null_mut();
+            if libc::posix_memalign(&mut ptr, layout.align(), size) == 0 {
+                ptr as *mut u8
+            } else {
+                core::ptr::null_mut()
+            }
+        }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, _layout: core::alloc::Layout) {
+        libc::free(ptr as *mut libc::c_void);
+    }
+    unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
+        let size = layout.size().max(1);
+        if layout.align() <= 16 {
+            libc::calloc(1, size) as *mut u8
+        } else {
+            let ptr = self.alloc(layout);
+            if !ptr.is_null() {
+                core::ptr::write_bytes(ptr, 0, size);
+            }
+            ptr
+        }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: core::alloc::Layout, new_size: usize) -> *mut u8 {
+        let size = layout.size().max(1);
+        let wanted = new_size.max(1);
+        if layout.align() <= 16 {
+            libc::realloc(ptr as *mut libc::c_void, wanted) as *mut u8
+        } else {
+            let new_ptr = self.alloc(core::alloc::Layout::from_size_align(wanted, layout.align()).unwrap_or(layout));
+            if new_ptr.is_null() {
+                return core::ptr::null_mut();
+            }
+            core::ptr::copy_nonoverlapping(ptr, new_ptr, size.min(wanted));
+            libc::free(ptr as *mut libc::c_void);
+            new_ptr
+        }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: LibcAlloc = LibcAlloc;
+
 // ---------------------------------------------------------------------------
 // environment accessors (read once)
 // ---------------------------------------------------------------------------
@@ -338,11 +405,11 @@ fn real_readlink_str(link: &str) -> Option<String> {
 }
 
 fn last_errno() -> i32 {
-    unsafe { *libc::__errno_location() }
+    unsafe { *errno_ptr() }
 }
 
 fn set_errno(e: i32) {
-    unsafe { *libc::__errno_location() = e };
+    unsafe { *errno_ptr() = e };
 }
 
 // ---------------------------------------------------------------------------
