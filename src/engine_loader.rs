@@ -100,7 +100,10 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
 /// (musl's ld.so *is* its libc).
 fn guest_libc_path(plan: &crate::elfload::ExecPlan) -> Option<PathBuf> {
     let is_libc = |p: &PathBuf| {
-        let n = p.file_name()?.to_string_lossy().to_string();
+        let n = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
         n.starts_with("libc.musl") || n == "libc.so.6" || n.starts_with("libc-")
     };
     if let PlanKind::Dynamic { resolved_libs, interp_host, .. } = &plan.kind {
