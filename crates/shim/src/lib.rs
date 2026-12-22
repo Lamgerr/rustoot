@@ -347,7 +347,9 @@ fn to_host(guest_abs_path: &str) -> String {
 fn resolve_final_host(host: &str) -> String {
     let root = rootfs();
     let mut cur = host.to_string();
+    dbg(&format!("resolve_final start cur={cur}"));
     for _ in 0..40 {
+        dbg(&format!("resolve_final iter cur={cur}"));
         let target = match real_readlink_str(&cur) {
             Some(t) => t,
             None => break,
@@ -460,6 +462,7 @@ fn spin_unlock() {
 }
 
 fn real_symbol(name: &str) -> usize {
+    dbg(&format!("real_symbol enter {name}"));
     let hash = sym_hash(name);
     unsafe {
         spin_lock();
@@ -473,7 +476,9 @@ fn real_symbol(name: &str) -> usize {
         let cname = CString::new(name).unwrap();
         // dlsym is in libc itself; RTLD_NEXT asks for the next
         // definition after this preload (the guest libc's symbol).
+        dbg(&format!("real_symbol dlsym RTLD_NEXT {name}"));
         let p = libc::dlsym(libc::RTLD_NEXT, cname.as_ptr()) as usize;
+        dbg(&format!("real_symbol dlsym {name} -> {p:#x}"));
         for slot in SYM_SLOTS.iter_mut() {
             if slot.1 == 0 {
                 *slot = (hash, p);
@@ -502,9 +507,11 @@ fn real_readlink_str(link: &str) -> Option<String> {
     if f.is_null() {
         return None;
     }
+    dbg(&format!("real_readlink_str call {link}"));
     let cpath = CString::new(link).ok()?;
     let mut buf = vec![0u8; 4096];
     let n = unsafe { (*f)(cpath.as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    dbg(&format!("real_readlink_str -> {n}"));
     if n < 0 {
         return None;
     }
