@@ -545,6 +545,15 @@ mod tests {
         };
         let elf = synthetic_elf(Some(interp), &[]);
         std::fs::write(rootfs.join("bin/prog"), &elf).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                rootfs.join("bin/prog"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
         let interp_host = rootfs.join(interp.trim_start_matches('/'));
         std::fs::create_dir_all(interp_host.parent().unwrap()).unwrap();
         std::fs::write(&interp_host, &elf).unwrap();
