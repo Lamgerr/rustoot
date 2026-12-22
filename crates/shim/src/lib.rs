@@ -31,21 +31,60 @@ use alloc::{format, vec};
 use core::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use core::ptr;
 
 type ModeT = u32;
 
 // --- no_std runtime glue --------------------------------------------------
-// Bionic exposes errno via __errno(); glibc via __errno_location().
-#[cfg(target_os = "android")]
+// errno location differs per libc: Bionic has __errno (no
+// __errno_location), musl/glibc have __errno_location. Resolve at
+// runtime via dlsym(RTLD_DEFAULT) so one shim serves every guest libc.
+static ERRNO_FN: AtomicUsize = AtomicUsize::new(0);
+static mut ERRNO_FALLBACK: c_int = 0;
+
 fn errno_ptr() -> *mut c_int {
-    unsafe { libc::__errno() }
+    let cached = ERRNO_FN.load(Ordering::Relaxed);
+    if cached != 0 {
+        let f: unsafe extern "C" fn() -> *mut c_int = unsafe { core::mem::transmute(cached) };
+        return unsafe { f() };
+    }
+    for name in ["__errno_location", "__errno"] {
+        let cname = CString::new(name).unwrap();
+        let p = unsafe { libc::dlsym(core::ptr::null_mut(), cname.as_ptr()) } as usize;
+        if p != 0 {
+            ERRNO_FN.store(p, Ordering::Relaxed);
+            let f: unsafe extern "C" fn() -> *mut c_int = unsafe { core::mem::transmute(p) };
+            return unsafe { f() };
+        }
+    }
+    // No portable errno symbol found (should not happen on Linux
+    // libcs): fall back to a process-global cell.
+    unsafe { &raw mut ERRNO_FALLBACK }
 }
-#[cfg(not(target_os = "android"))]
-fn errno_ptr() -> *mut c_int {
-    unsafe { libc::__errno_location() }
+
+// Symbols the prebuilt core/alloc objects reference but musl lacks.
+// These are only reachable from shim-internal Rust frames (our code
+// is panic=abort); guest C++ uses __gxx_personality_v0, never these.
+#[no_mangle]
+pub unsafe extern "C" fn __register_atfork(
+    _prepare: Option<unsafe extern "C" fn()>,
+    _parent: Option<unsafe extern "C" fn()>,
+    _child: Option<unsafe extern "C" fn()>,
+    _handle: *mut c_void,
+) -> c_int {
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn _Unwind_Resume(_ex: *mut c_void) {
+    libc::abort()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rust_eh_personality() -> u32 {
+    0
 }
 
 #[panic_handler]
