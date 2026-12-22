@@ -244,8 +244,17 @@ fn plan_guest(rootfs: &Path, guest_prog: &str, argv: &[String]) -> Result<ExecPl
             rootfs.display()
         );
     }
-    let bytes = read_head(&host_prog, 64 * 1024)
-        .with_context(|| format!("loader: reading {}", host_prog.display()))?;
+    // goblin needs the dynamic string table, which can sit well past
+    // the first 64 KiB (busybox does) - read the whole file (capped).
+    let bytes = {
+        let md = std::fs::metadata(&host_prog)
+            .with_context(|| format!("loader: stat {}", host_prog.display()))?;
+        if md.len() > 64 * 1024 * 1024 {
+            anyhow::bail!("loader: {} is implausibly large ({} bytes)", host_prog.display(), md.len());
+        }
+        std::fs::read(&host_prog)
+            .with_context(|| format!("loader: reading {}", host_prog.display()))?
+    };
 
     // Script?
     if bytes.starts_with(b"#!") {
