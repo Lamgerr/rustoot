@@ -50,9 +50,23 @@ fn errno_ptr() -> *mut c_int {
         let f: unsafe extern "C" fn() -> *mut c_int = unsafe { core::mem::transmute(cached) };
         return unsafe { f() };
     }
-    for name in ["__errno_location", "__errno"] {
-        let cname = CString::new(name).unwrap();
-        let p = unsafe { libc::dlsym(core::ptr::null_mut(), cname.as_ptr()) } as usize;
+    // Prefer the guest libc handle (unambiguous); fall back to
+    // RTLD_DEFAULT. Bionic: __errno; musl/glibc: __errno_location.
+    let handle = guest_libc_handle();
+    let mut candidates: [usize; 2] = [0, 0];
+    if handle != 0 {
+        for (i, name) in ["__errno_location", "__errno"].iter().enumerate() {
+            let cname = CString::new(*name).unwrap();
+            candidates[i] = unsafe { libc::dlsym(handle as *mut c_void, cname.as_ptr()) } as usize;
+        }
+    }
+    if candidates == [0, 0] {
+        for (i, name) in ["__errno_location", "__errno"].iter().enumerate() {
+            let cname = CString::new(*name).unwrap();
+            candidates[i] = unsafe { libc::dlsym(core::ptr::null_mut(), cname.as_ptr()) } as usize;
+        }
+    }
+    for p in candidates {
         if p != 0 {
             ERRNO_FN.store(p, Ordering::Relaxed);
             let f: unsafe extern "C" fn() -> *mut c_int = unsafe { core::mem::transmute(p) };
@@ -679,7 +693,7 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: ModeT) ->
         return -1;
     }
     let r = (*real)(h.as_ptr(), flags, mode);
-    dbg(&format!("open real -> {r} errno={}", last_errno()));
+    dbg(&format!("open real -> {r}"));
     r
 }
 
