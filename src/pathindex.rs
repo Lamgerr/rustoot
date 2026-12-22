@@ -172,14 +172,20 @@ impl PathIndex {
     /// O(1) HashMap lookup of a guest absolute path. Returns the entry
     /// plus the verified host path beneath the rootfs.
     pub fn resolve(&self, guest_abs: &str) -> Option<(IndexEntry, PathBuf)> {
-        let norm = normalize_guest(guest_abs);
+        // Escape attempts (`..` above the guest root) resolve to None:
+        // the index never reports a host path outside the rootfs, and
+        // callers distinguish "traversal" from "inside the jail".
+        let norm = normalize_guest(guest_abs)?;
         let e = self.entries.get(&norm)?;
         let host = crate::pathjail::lexical_join(&self.root, &norm).ok()?;
         Some((e.clone(), host))
     }
 
     pub fn contains(&self, guest_abs: &str) -> bool {
-        self.entries.contains_key(&normalize_guest(guest_abs))
+        match normalize_guest(guest_abs) {
+            Some(norm) => self.entries.contains_key(&norm),
+            None => false,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -191,21 +197,23 @@ impl PathIndex {
     }
 }
 
-fn normalize_guest(p: &str) -> String {
+fn normalize_guest(p: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     for c in p.split('/') {
         match c {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                // `..` at the guest root would escape the jail: reject
+                // rather than clamp, matching pathjail::guest_relative.
+                parts.pop()?;
             }
             other => parts.push(other),
         }
     }
     if parts.is_empty() {
-        "/".to_string()
+        Some("/".to_string())
     } else {
-        format!("/{}", parts.join("/"))
+        Some(format!("/{}", parts.join("/")))
     }
 }
 
@@ -270,15 +278,19 @@ mod tests {
         let (entry, host) = idx.resolve("/usr/bin/hello").unwrap();
         assert!(entry.executable);
         assert_eq!(host, dir.join("usr/bin/hello"));
-        // Traversal attempts normalize inside the jail instead of escaping.
+        // Internal `..` that stays inside resolves; escaping `..` does not.
         assert!(idx.resolve("/etc/../etc/hosts").is_some());
+        assert!(idx.resolve("/../etc/hosts").is_none());
+        assert!(!idx.contains("/../../etc/passwd"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn normalize_cases() {
-        assert_eq!(normalize_guest("/usr//bin/"), "/usr/bin");
-        assert_eq!(normalize_guest("/"), "/");
-        assert_eq!(normalize_guest("/a/b/../c"), "/a/c");
+        assert_eq!(normalize_guest("/usr//bin/").unwrap(), "/usr/bin");
+        assert_eq!(normalize_guest("/").unwrap(), "/");
+        assert_eq!(normalize_guest("/a/b/../c").unwrap(), "/a/c");
+        assert_eq!(normalize_guest("/../etc/passwd"), None);
+        assert_eq!(normalize_guest("/a/../../etc/passwd"), None);
     }
 }
