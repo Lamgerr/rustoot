@@ -76,11 +76,30 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
+      - uses: actions/checkout@v4
+      # Release assets are used instead of Actions artifacts because the
+      # account artifact quota may be exhausted; the binaries are built
+      # here directly so a quota outage cannot block a release.
+      - uses: nttld/setup-ndk@v1
+        id: setup-ndk
         with:
-          pattern: rustoot-*
-          merge-multiple: true
+          ndk-version: r26
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: build x86_64 linux binary
+        run: |
+          cargo build --release --locked
+          cp target/release/rustoot rustoot-x86_64-linux
+      - name: build aarch64 android binary
+        env:
+          CC_aarch64_linux_android: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
+          CXX_aarch64_linux_android: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++
+          AR_aarch64_linux_android: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
+        run: |
+          cargo build --release --locked --target aarch64-linux-android
+          cp target/aarch64-linux-android/release/rustoot rustoot-aarch64-linux-android
       - name: attach binaries to release
         uses: softprops/action-gh-release@v2
         with:
