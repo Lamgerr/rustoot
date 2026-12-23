@@ -609,11 +609,11 @@ pub async fn spawn_supervised(
                 // *caught* handlers reset on exec - ignored persists).
                 unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
                 if let Some(prog) = &seccomp_prog {
-                    let r = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                    let r = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
                     if r != 0 {
                         if strict {
                             sup_write("rustoot: seccomp strict: PR_SET_NO_NEW_PRIVS failed\n");
-                            libc::_exit(125);
+                            unsafe { libc::_exit(125) };
                         }
                         sup_write("rustoot: warning: PR_SET_NO_NEW_PRIVS failed; seccomp not applied\n");
                     } else if let Err(e) = seccompiler::apply_filter(prog) {
@@ -621,7 +621,7 @@ pub async fn spawn_supervised(
                             let mut buf = String::from("rustoot: seccomp strict install failed: ");
                             buf.push_str(&format!("{e}\n"));
                             sup_write(&buf);
-                            libc::_exit(125);
+                            unsafe { libc::_exit(125) };
                         }
                         let mut buf = String::from("rustoot: warning: seccomp not applied: ");
                         buf.push_str(&format!("{e}\n"));
