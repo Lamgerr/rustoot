@@ -173,7 +173,9 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
     let _ = std::fs::create_dir_all(&cwd_host);
 
     if let Some(nr) = &native_req {
-        eprintln!("[engine_loader] native_req.argv = {:?}, guest_prog = {:?}", nr.argv, nr.guest_prog);
+        if std::env::var_os("RUSTOOT_DEBUG").is_some() {
+            eprintln!("[engine_loader] native_req.argv = {:?}, guest_prog = {:?}", nr.argv, nr.guest_prog);
+        }
     }
     crate::engine::spawn_supervised(&plan.host_program, &plan.argv, &cmd_env, &cwd_host, &req.seccomp, native_req, trace_cfg).await
 }
