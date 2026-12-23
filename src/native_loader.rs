@@ -50,7 +50,7 @@ mod rt {
     pub const TLS_DTPMOD64: u32 = 1038;
     pub const TLS_DTPOFF64: u32 = 1039;
     pub const TLS_TPREL64: u32 = 1030;
-    pub const TLS_DESC: u32 = 1037;
+    pub const TLS_DESC: u32 = 1031;
     pub const NR_GETPID: i64 = 172;
 }
 #[cfg(target_arch = "x86_64")]
@@ -78,7 +78,7 @@ mod rt {
     pub const TLS_DTPMOD64: u32 = 1038;
     pub const TLS_DTPOFF64: u32 = 1039;
     pub const TLS_TPREL64: u32 = 1030;
-    pub const TLS_DESC: u32 = 1037;
+    pub const TLS_DESC: u32 = 1031;
     pub const NR_GETPID: i64 = 172;
 }
 
@@ -983,11 +983,16 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                 rt::TLS_DESC => {
                     // desc = { fun: _dl_tlsdesc_return, arg: sym_addr - tp }
                     let arg = match &resolved {
-                        Some(r) => (r.addr as i64).wrapping_sub(tp as i64).wrapping_add(addend),
-                        None => addend,
-                    };
+                        Some(r) => {
+                            let block = objects[r.obj_idx].tls_block;
+                            (block as i64).wrapping_add(r.st_value as i64).wrapping_sub(tp as i64)
+                        }
+                        None => 0,
+                    }.wrapping_add(addend);
                     put64(target, provider["_dl_tlsdesc_return"] as u64);
                     puti64(target + 8, arg);
+                    // Skip the argument slot (8 bytes ahead) to avoid re-processing
+                    done_offsets.insert(target + 8);
                 }
                 0 => {}
                 other => {
