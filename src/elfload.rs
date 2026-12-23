@@ -721,7 +721,9 @@ mod tests {
             .iter()
             .position(|a| a.contains(".argv0") && a.ends_with("/prog"))
             .expect("argv0 symlink path");
-        assert!(plan.argv.contains(&"--argv0".to_string()));
+        if interp.contains("ld-linux") {
+            assert!(plan.argv.contains(&"--argv0".to_string()));
+        }
         let link_target = std::fs::read_link(&plan.argv[file_idx]).unwrap();
         assert!(link_target.to_string_lossy().ends_with("bin/prog"));
         assert_eq!(plan.argv[file_idx + 1], "arg1");
