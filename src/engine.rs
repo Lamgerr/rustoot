@@ -229,6 +229,8 @@ pub async fn execute(req: RunRequest, cfg: &Config) -> Result<i32> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn wait_traced(pid: i32) -> i32 {
     use std::os::raw::c_void;
+    let debug = std::env::var_os("RUSTOOT_TRACE_DEBUG").is_some();
+    let mut stop_pending: Option<i32> = None;
     loop {
         let mut status: libc::c_int = 0;
         let w = unsafe { libc::waitpid(pid, &mut status, 0) };
@@ -248,6 +250,9 @@ fn wait_traced(pid: i32) -> i32 {
             continue;
         }
         let sig = unsafe { libc::WSTOPSIG(status) };
+        if debug {
+            eprintln!("[trace] stop sig={sig}");
+        }
         if sig == libc::SIGSYS {
             // Read registers, fake the return, skip the syscall insn.
             #[repr(C)]
@@ -273,6 +278,9 @@ fn wait_traced(pid: i32) -> i32 {
                     293 | 435 | 437 => Some((-38i64) as u64), // rseq/clone3/openat2 -> ENOSYS
                     _ => None,
                 };
+                if debug {
+                    eprintln!("[trace] SIGSYS nr={nr} fake={fake:?} get={get}");
+                }
                 if let Some(f) = fake {
                     regs.v[ret_i] = f;
                     regs.v[pc_i] += if cfg!(target_arch = "x86_64") { 2 } else { 4 };
@@ -280,9 +288,19 @@ fn wait_traced(pid: i32) -> i32 {
                         iov_base: &mut regs as *mut Regs as *mut c_void,
                         iov_len: core::mem::size_of::<Regs>(),
                     };
-                    unsafe {
-                        libc::ptrace(libc::PTRACE_SETREGSET, pid as libc::pid_t, 1usize as *mut c_void, &mut iov2 as *mut libc::iovec as *mut c_void);
+                    let setr = unsafe {
+                        libc::ptrace(libc::PTRACE_SETREGSET, pid as libc::pid_t, 1usize as *mut c_void, &mut iov2 as *mut libc::iovec as *mut c_void)
+                    };
+                    if setr != 0 {
+                        // Register write failed: delivering SIGSYS (die)
+                        // beats re-trapping forever.
+                        if debug {
+                            eprintln!("[trace] SETREGSET failed");
+                        }
+                        unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), sig as *mut c_void) };
+                        continue;
                     }
+                    stop_pending = None;
                     unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), core::ptr::null_mut::<c_void>()) };
                     continue;
                 }
@@ -293,8 +311,16 @@ fn wait_traced(pid: i32) -> i32 {
             // Exec trap / breakpoint: suppress and continue.
             unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), core::ptr::null_mut::<c_void>()) };
         } else if sig == libc::SIGSTOP || sig == libc::SIGTSTP || sig == libc::SIGTTIN || sig == libc::SIGTTOU {
-            unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), sig as *mut c_void) };
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            // Group-stop: first report injects the stop signal, the
+            // second (group-stop complete) continues with 0 and parks
+            // in waitpid until SIGCONT - no busy loop.
+            if stop_pending == Some(sig) {
+                stop_pending = None;
+                unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), core::ptr::null_mut::<c_void>()) };
+            } else {
+                stop_pending = Some(sig);
+                unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), sig as *mut c_void) };
+            }
         } else {
             unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), sig as *mut c_void) };
         }
