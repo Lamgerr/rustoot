@@ -233,7 +233,7 @@ fn wait_traced(pid: i32) -> i32 {
     let mut stop_pending: Option<i32> = None;
     loop {
         let mut status: libc::c_int = 0;
-        let w = unsafe { libc::waitpid(pid, &mut status, 0) };
+        let w = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
         if w < 0 {
             match std::io::Error::last_os_error().raw_os_error() {
                 Some(libc::EINTR) => continue,
