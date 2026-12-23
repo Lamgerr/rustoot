@@ -536,6 +536,53 @@ fn align_up(x: usize, a: usize) -> usize {
     }
 }
 
+/// Apply a DT_RELR (packed relative relocation) table. glibc links its
+/// shared objects with RELR now, so skipping it leaves relative
+/// pointers in .data.rel.ro/.init_array as raw link-time vaddrs.
+fn apply_relr(bias: usize, table: usize, size: usize, ent: usize) {
+    if ent != core::mem::size_of::<usize>() {
+        return;
+    }
+    let word = core::mem::size_of::<usize>();
+    let mut off = 0usize;
+    let mut where_: usize = 0;
+    while off + ent <= size {
+        let entry = unsafe { *((table + off) as *const usize) };
+        if entry & 1 == 0 {
+            where_ = entry;
+            let p = bias.wrapping_add(where_) as *mut usize;
+            unsafe { *p = (*p).wrapping_add(bias) };
+        } else {
+            let mut bits = entry >> 1;
+            let mut i = 0usize;
+            while bits != 0 {
+                if bits & 1 != 0 {
+                    let p = bias
+                        .wrapping_add(where_)
+                        .wrapping_add((i + 1) * word) as *mut usize;
+                    unsafe { *p = (*p).wrapping_add(bias) };
+                }
+                bits >>= 1;
+                i += 1;
+            }
+            where_ = where_.wrapping_add(63 * word);
+        }
+        off += ent;
+    }
+}
+
+/// DT_INIT_ARRAY entries may already be absolute (RELA/RELR applied by
+/// the loop above, e.g. rust-lld emits R_*_RELATIVE per slot) or still
+/// hold a link-time vaddr. Adding the bias unconditionally turns the
+/// former into a wild pointer.
+fn init_array_entry(bias: usize, raw: usize) -> usize {
+    if bias != 0 && raw >= bias {
+        raw
+    } else {
+        bias.wrapping_add(raw)
+    }
+}
+
 unsafe fn jump_to(entry: usize, sp: usize, argc: i32, argv: usize, envp: usize) -> ! {
     // aarch64 _start ABI: x0=argc, x1=argv, x2=envp, sp=stack top.
     // Every named operand is referenced in the template so the
@@ -911,7 +958,11 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     // is set before init calls below.
     for oi in (0..objects.len()).rev() {
         if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] relocating obj {oi}"); }
-        let (relocs, dynsym_names): (Vec<(u64, Option<i64>, usize, u32)>, Vec<String>) = {
+        let (relocs, dynsym_names, relr): (
+            Vec<(u64, Option<i64>, usize, u32)>,
+            Vec<String>,
+            Option<(usize, usize, usize)>,
+        ) = {
             let elf = objects[oi].parse()?;
             let mut v: Vec<(u64, Option<i64>, usize, u32)> = Vec::new();
             let mut names: Vec<String> = Vec::new();
@@ -932,9 +983,29 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
             for r in elf.pltrelocs.iter() {
                 v.push((r.r_offset, r.r_addend, r.r_sym, r.r_type));
             }
-            (v, names)
+            let mut relr_addr: Option<usize> = None;
+            let mut relr_size: Option<usize> = None;
+            let mut relr_ent: Option<usize> = None;
+            if let Some(d) = &elf.dynamic {
+                for e in d.dyns.iter() {
+                    match e.d_tag {
+                        36 => relr_addr = Some(e.d_val as usize), // DT_RELR
+                        35 => relr_size = Some(e.d_val as usize), // DT_RELRSZ
+                        37 => relr_ent = Some(e.d_val as usize),  // DT_RELRENT
+                        _ => {}
+                    }
+                }
+            }
+            let relr = match (relr_addr, relr_size) {
+                (Some(a), Some(s)) => Some((a, s, relr_ent.unwrap_or(8))),
+                _ => None,
+            };
+            (v, names, relr)
         };
         let bias = objects[oi].bias;
+        if let Some((table, size, ent)) = relr {
+            apply_relr(bias, bias.wrapping_add(table), size, ent);
+        }
         let mut done_offsets: HashSet<u64> = HashSet::new();
         for (r_offset, r_addend, r_sym, r_type) in relocs {
             if !done_offsets.insert(r_offset) {
@@ -1112,11 +1183,12 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                         let sz = sz_dyn.map(|x| x.d_val as usize).unwrap_or(0);
                         let mut off = 0usize;
                         while off + 8 <= sz {
-                            let f = unsafe { *((arr + off) as *const u64) } as usize;
-                            if f != 0 && f != u64::MAX as usize {
-                                finis.push(f);
-                            }
+                            let raw = unsafe { *((arr + off) as *const u64) } as usize;
                             off += 8;
+                            if raw == 0 || raw == usize::MAX {
+                                continue;
+                            }
+                            finis.push(init_array_entry(o.bias, raw));
                         }
                     }
                     if dynent.d_tag == 9 {
@@ -1212,15 +1284,17 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                         .unwrap_or(0);
                     let mut off = 0usize;
                     while off + 8 <= sz {
-                        let f = bias.wrapping_add(unsafe { *((arr + off) as *const u64) } as usize);
-                        if f != 0 && f != u64::MAX as usize {
-                            if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
-                                eprintln!("[native] init DT_INIT_ARRAY obj={oi} off={off} addr={f:#x}");
-                            }
-                            let fun: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
-                            unsafe { fun() };
-                        }
+                        let raw = unsafe { *((arr + off) as *const u64) } as usize;
                         off += 8;
+                        if raw == 0 || raw == usize::MAX {
+                            continue;
+                        }
+                        let f = init_array_entry(bias, raw);
+                        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
+                            eprintln!("[native] init DT_INIT_ARRAY obj={oi} off={off} addr={f:#x}");
+                        }
+                        let fun: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
+                        unsafe { fun() };
                     }
                 }
             }
