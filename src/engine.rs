@@ -317,6 +317,9 @@ fn wait_traced(pid: i32) -> i32 {
             if stop_pending == Some(sig) {
                 stop_pending = None;
                 unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), core::ptr::null_mut::<c_void>()) };
+                // Non-interactive guests have no shell to fg them;
+                // resume so tcsetattr-style stops don't wedge the run.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
             } else {
                 stop_pending = Some(sig);
                 unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), sig as *mut c_void) };
@@ -428,7 +431,9 @@ pub async fn spawn_supervised(
         }
     }
 
-    let mut child = tokio::process::Command::from(cmd)
+    // std child (not tokio::process::Child): tokio's SIGCHLD driver
+    // competes for wait notifications and swallows ptrace stops.
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning {}", program.display()))?;
 
@@ -446,7 +451,7 @@ pub async fn spawn_supervised(
     #[cfg(unix)]
     let forward_handles: Vec<tokio::task::AbortHandle> = {
         let mut handles = Vec::new();
-        if let Some(pid) = child.id().map(|id| id as i32) {
+        if let Some(pid) = Some(child.id() as i32) {
             use tokio::signal::unix::{signal, SignalKind};
             let kinds: [(SignalKind, i32); 4] = [
                 (SignalKind::interrupt(), libc::SIGINT),
@@ -472,42 +477,32 @@ pub async fn spawn_supervised(
     #[cfg(not(unix))]
     let forward_handles: Vec<tokio::task::AbortHandle> = Vec::new();
 
+    let child_pid = child.id() as i32;
     let code = if is_traced {
-        match child.id() {
-            Some(pid) => {
-                // NOTE: tokio owns the Child handle; wait_traced drives
-                // waitpid directly. SIGCHLD handling must not race:
-                // tokio's wait would reap too, so we never call it here.
-                let pid_i = pid as i32;
-                // tokio's Child drop does not reap (kill_on_drop is
-                // false by default) and we never call .wait() on this
-                // branch, so driving waitpid ourselves is race-free.
-                // Blocking loop runs on the blocking pool.
-                match tokio::task::spawn_blocking(move || wait_traced(pid_i)).await {
-                    Ok(code) => code,
-                    Err(_) => 1,
-                }
-            }
-            None => 1,
+        match tokio::task::spawn_blocking(move || wait_traced(child_pid)).await {
+            Ok(code) => code,
+            Err(_) => 1,
         }
     } else {
-        let status = child.wait().await.context("waiting for guest child")?;
-        match status.code() {
-            Some(c) => c,
-            None => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::ExitStatusExt;
-                    match status.signal() {
-                        Some(sig) => 128 + sig,
-                        None => 1,
+        match tokio::task::spawn_blocking(move || child.wait()).await {
+            Ok(Ok(status)) => match status.code() {
+                Some(c) => c,
+                None => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::ExitStatusExt;
+                        match status.signal() {
+                            Some(sig) => 128 + sig,
+                            None => 1,
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        1
                     }
                 }
-                #[cfg(not(unix))]
-                {
-                    1
-                }
-            }
+            },
+            _ => 1,
         }
     };
     for h in &forward_handles {
