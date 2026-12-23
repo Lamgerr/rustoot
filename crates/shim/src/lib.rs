@@ -553,13 +553,48 @@ extern "C" fn sigsys_handler(
 
 extern "C" fn shim_init() {
     dbg("shim_init: installing SIGSYS handler");
-    unsafe {
-        let mut sa: libc::sigaction = core::mem::zeroed();
-        sa.sa_sigaction = sigsys_handler as usize;
-        sa.sa_flags = libc::SA_SIGINFO;
-        libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGSYS, &sa, core::ptr::null_mut());
+    // Raw rt_sigaction with the KERNEL struct layout: passing a
+    // Bionic-layout libc::sigaction to glibc's sigaction() wrapper
+    // corrupts the install (field order differs per libc).
+    #[repr(C)]
+    struct KernelSigaction {
+        handler: usize,
+        flags: u64,
+        restorer: usize,
+        mask: [u64; 1],
     }
+    #[cfg(target_arch = "aarch64")]
+    const NR_RT_SIGACTION: i64 = 134;
+    #[cfg(target_arch = "x86_64")]
+    const NR_RT_SIGACTION: i64 = 13;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const NR_RT_SIGACTION: i64 = 134;
+    let act = KernelSigaction {
+        handler: sigsys_handler as usize,
+        flags: libc::SA_SIGINFO as u64,
+        restorer: shim_restorer as usize,
+        mask: [0],
+    };
+    unsafe {
+        raw_syscall4(
+            NR_RT_SIGACTION,
+            libc::SIGSYS as usize,
+            &act as *const KernelSigaction as usize,
+            0,
+            8, // kernel sigsetsize
+        );
+    }
+}
+
+/// rt_sigreturn trampoline required as sa_restorer by the kernel.
+#[no_mangle]
+pub unsafe extern "C" fn shim_restorer() {
+    #[cfg(target_arch = "aarch64")]
+    core::arch::asm!("mov x8, #139", "svc #0", options(noreturn));
+    #[cfg(target_arch = "x86_64")]
+    core::arch::asm!("mov rax, 15", "syscall", options(noreturn));
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    core::arch::asm!("ud2", options(noreturn));
 }
 
 #[used]
