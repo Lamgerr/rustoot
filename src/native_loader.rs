@@ -1153,10 +1153,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         let stack_slice = unsafe { core::slice::from_raw_parts(stack as *const u64, 8) };
         eprintln!("[native] stack[0..8]: {:?}", stack_slice);
     }
-    let argc = req.argv.len() as i32;
-    let argv_ptr = stack + 8;
-    let envp_ptr = stack + 8 + (argc as usize + 1) * 8;
-    unsafe { jump_to(entry, stack, argc, argv_ptr, envp_ptr) }
+    unsafe { jump_to(entry, stack) }
     Ok(())
 }
 
