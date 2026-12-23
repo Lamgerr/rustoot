@@ -1157,13 +1157,9 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     let skip_inits = std::env::var_os("RUSTOOT_NATIVE_NO_INIT").is_some();
     if !skip_inits {
     // Install SIGSEGV handler so crashing constructors are skipped
-    type SigjmpBuf = [u8; 256];
-    static mut CRASH_JMP: SigjmpBuf = unsafe { core::mem::zeroed() };
-    static mut CRASH_ACTIVE: bool = false;
-    extern "C" {
-        fn sigsetjmp(buf: *mut u8, savesigs: libc::c_int) -> libc::c_int;
-        fn siglongjmp(buf: *mut u8, val: libc::c_int) -> !;
-    }
+    // Install a SIGSEGV handler so a crashing constructor reports its fault
+    // address instead of silently killing the loader; the constructor itself
+    // still runs unprotected (we want it to either work or surface the bug).
     extern "C" fn crash_handler(_signo: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) -> ! {
         unsafe {
             if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
@@ -1171,9 +1167,8 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                 let addr = *(info.add(4) as *const usize);
                 eprintln!("[native] SIGSEGV si_addr={:#x}", addr);
             }
-            if CRASH_ACTIVE { siglongjmp(&mut CRASH_JMP as *mut SigjmpBuf as *mut u8, 1); }
+            unsafe { libc::_exit(139) };
         }
-        unsafe { libc::_exit(139) };
     }
     let mut old_segv: libc::sigaction = unsafe { core::mem::zeroed() };
     let mut new_segv: libc::sigaction = unsafe { core::mem::zeroed() };
@@ -1198,13 +1193,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                             eprintln!("[native] init DT_INIT obj={oi} addr={f:#x}");
                         }
                         let fun: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
-                        unsafe {
-                            CRASH_ACTIVE = true;
-                            if sigsetjmp(&mut CRASH_JMP as *mut SigjmpBuf as *mut u8, 1) == 0 {
-                                fun();
-                            }
-                            CRASH_ACTIVE = false;
-                        }
+                        unsafe { fun() };
                     }
                 }
                 if dynent.d_tag == 25 {
@@ -1224,13 +1213,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                                 eprintln!("[native] init DT_INIT_ARRAY obj={oi} off={off} addr={f:#x}");
                             }
                             let fun: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
-                            unsafe {
-                                CRASH_ACTIVE = true;
-                                if sigsetjmp(&mut CRASH_JMP as *mut SigjmpBuf as *mut u8, 1) == 0 {
-                                    fun();
-                                }
-                                CRASH_ACTIVE = false;
-                            }
+                            unsafe { fun() };
                         }
                         off += 8;
                     }
