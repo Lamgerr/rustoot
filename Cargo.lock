@@ -790,6 +790,7 @@ name = "rustoot"
 version = "0.4.0"
 dependencies = [
  "anyhow",
+ "cc",
  "clap",
  "env_logger",
  "flate2",
