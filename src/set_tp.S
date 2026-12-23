@@ -1,8 +1,8 @@
-// Set the aarch64 userspace thread pointer register (tpidr_el0).
-// Called as: rustoot_set_tp(tp: usize) in x0.
+// Test: write zero to tpidr_el0. If this crashes, tpidr_el0 writes are
+// blocked on this kernel.
 .section .text
 .global rustoot_set_tp
 .align 2
 rustoot_set_tp:
-    msr tpidr_el0, x0
+    msr tpidr_el0, xzr
     ret
