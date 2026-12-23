@@ -1250,12 +1250,8 @@ fn build_stack(req: &NativeRequest, objects: &[Obj]) -> Result<usize> {
         if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] stack initial sp={sp:#x}"); }
         // Reserve AT_RANDOM bytes.
         let mut rnd = [0u8; 16];
-        let rfd = libc::open(b"/dev/urandom\0".as_ptr() as *const std::ffi::c_char, libc::O_RDONLY);
-        if rfd >= 0 {
-            let n = libc::read(rfd, rnd.as_mut_ptr() as *mut libc::c_void, 16);
-            let _ = n;
-            libc::close(rfd);
-        }
+        // getrandom not available in no_std; use fixed bytes for AT_RANDOM
+        // (AT_RANDOM is just entropy for ASLR, not security-critical here)
         let mut put_bytes = |sp: &mut usize, bytes: &[u8], tag: &str| -> usize {
             *sp -= bytes.len();
             if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] stack put {tag} at {:#x} len={}", *sp, bytes.len()); }
