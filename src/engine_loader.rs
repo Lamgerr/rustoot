@@ -136,6 +136,9 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
         .join(req.guest_cwd.trim_start_matches('/'));
     let _ = std::fs::create_dir_all(&cwd_host);
 
+    if let Some(nr) = &native_req {
+        eprintln!("[engine_loader] native_req.argv = {:?}, guest_prog = {:?}", nr.argv, nr.guest_prog);
+    }
     crate::engine::spawn_supervised(&plan.host_program, &plan.argv, &cmd_env, &cwd_host, &req.seccomp, native_req).await
 }
 
