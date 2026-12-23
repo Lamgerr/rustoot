@@ -1,0 +1,205 @@
+RUSTOOT VS PROOT
+
+Current Rustoot state: v0.4.10 (commit 2e7ec4d)
+
+Verified on aarch64 Termux:
+- /bin/true with shim: exit 0
+- /bin/true without shim: exit 0
+- /bin/sh -c 'echo NATIVE_OK' with shim: exit 0, NATIVE_OK
+- /bin/sh -c 'echo NATIVE_OK' without shim: exit 0, NATIVE_OK
+- /bin/echo hello: exit 0, hello
+- Shim is TLS-free.
+- No proot dependency.
+- cargo test --workspace: 29 + 1 tests pass.
+- x86_64 development host: native /bin/true works; native /bin/sh without shim works.
+- x86_64 /bin/sh with the host shim still crashes with 139; this is a separate unresolved issue.
+
+The core difference
+
+PRoot does not implement an ELF loader. It relies on the guest's own ld.so to map
+segments, resolve symbols, apply relocations, set up TLS, and run constructors.
+PRoot's job is to intercept syscalls with ptrace and translate paths and other
+syscall arguments. That is why PRoot supports a broad range of binaries without
+reimplementing glibc.
+
+Rustoot native mode replaces the guest dynamic linker. It maps segments, applies
+relocations, creates TLS, runs constructors, and jumps to the guest entry point.
+That is much closer to writing a replacement ld.so than to writing a chroot tool.
+
+Why the custom ELF approach is harder
+
+A complete native loader needs:
+- ELF segment mapping, BSS, RELRO, and page permissions
+- DT_NEEDED resolution and symbol versioning
+- global, weak, and local symbol lookup
+- COPY, GLOB_DAT, JUMP_SLOT, RELATIVE, RELR, and IRELATIVE relocations
+- IFUNC resolvers
+- static TLS, dynamic TLS, TLSDESC, and DTV
+- __tls_get_addr and TLS for newly created threads
+- constructor order and constructor arguments
+- dlopen, dlsym, and dl_iterate_phdr
+- _rtld_global, _rtld_global_ro, and the _dl_* internals
+- r_debug, audit interfaces, and tunables
+- auxv details: AT_RANDOM, AT_PLATFORM, AT_HWCAP, AT_ENTRY, AT_BASE, AT_EXECFN
+- fork, execve, clone, rseq, signals, and vDSO
+- architecture-specific ABI for aarch64 and x86_64
+- path translation and syscall interception, separate from ELF loading
+
+This is effectively reimplementing glibc's dynamic linker, plus a PRoot-like
+runtime. glibc's ld.so has decades of compatibility work behind it.
+
+PRoot is simpler because it delegates all ELF and TLS work to the guest ld.so.
+Its complexity is in syscall interception, path translation, and edge cases, but
+not in ELF loading or relocation internals.
+
+Will Rustoot reach PRoot-like breadth?
+
+Not soon with the native-loader-only approach. It can theoretically get there,
+but the compatibility surface is very large.
+
+A realistic hybrid architecture:
+1. Default to the guest ld.so interpreter path for broad compatibility.
+2. Add a proper syscall/path-translation engine for that path, using ptrace or
+   an equivalent kernel mechanism.
+3. Keep the custom native loader as an optional fast path for tested glibc
+   binaries.
+4. Fall back automatically to the interpreter path when the native loader cannot
+   handle a binary.
+
+This preserves the "no proot dependency" goal, because the interception engine
+can be implemented independently.
+
+Trying to reach PRoot-level breadth only through the custom loader means
+reproducing too much of ld.so and glibc behavior. It is high-risk,
+version-sensitive, and likely to break when the guest distro updates.
+
+Time estimates
+
+These are rough engineering estimates, not promises. They assume substantial
+testing and experienced systems work.
+
+Milestone                                         Solo focused      Solo part-time
+Current v0.4.10 simple glibc binaries              done             done
+Basic Debian: coreutils, pipes, apt update/install 3-6 months       9-18 months
+Threads, dlopen, complex runtimes, signals         6-12 months      18-30 months
+Broad PRoot-like compatibility                     18-36+ months    years
+Production hardening, security, CI, docs           +6-12 months     +1-2 years
+
+If the project pivots to the guest-ld.so interpreter plus a syscall/path
+translation engine:
+
+Basic PRoot-like compatibility for Debian          2-6 months focused
+Broad distro and binary coverage                   6-18 months
+Production quality                                 12-24+ months
+
+Still not trivial, but far more realistic than reimplementing ld.so.
+
+Lightweight comparison
+
+Binary and install footprint:
+- Rustoot aarch64 binary is about 4.3 MB, plus a 95 KB shim.
+- PRoot is a small C binary, and proot-distro is scripts.
+- Neither is dramatically lighter in disk terms.
+
+Runtime overhead:
+- PRoot stops the guest on syscalls, so syscall-heavy work pays a real cost.
+- Rustoot native mode avoids per-syscall ptrace path translation and uses the
+  shim for path handling, so its design should be lighter on syscall-heavy
+  workloads.
+- Rustoot's shim only covers libc-level paths. Programs using raw syscalls can
+  bypass translation. PRoot covers all syscalls, including static binaries and
+  arbitrary runtimes.
+
+Performance and speed
+
+There are no credible Rustoot benchmarks yet. Any claim that Rustoot is faster
+is currently theoretical.
+
+Reasonable statements:
+- Both are native CPU execution on the same architecture; neither emulates CPU
+  instructions.
+- PRoot's ptrace overhead is per syscall, not per instruction. CPU-bound code is
+  close to native; I/O and process-heavy code are slower.
+- Rustoot's native loader has the potential to be faster because it avoids
+  PRoot's syscall-stop and path-translation tax and does not spawn ld.so.
+- Rustoot's loader does its own symbol resolution, relocation, and TLS setup,
+  which can add startup cost. Whether that is a net win needs measurement.
+- Cross-architecture x86_64 on aarch64 is dominated by QEMU in both cases, so
+  PRoot versus Rustoot is not the main factor.
+
+A proper benchmark should cover:
+- startup time for /bin/true, /bin/sh -c true, and a dynamically loaded program
+- apt update, apt install, and dpkg less
+- find /usr and grep -R over the rootfs
+- tar extraction and compilation
+- shell pipelines and redirection
+- a multi-threaded workload
+- with and without shim
+- peak RSS, binary size, and syscall counts
+- PRoot and native Linux as baselines
+
+Accessibility
+
+PRoot is clearly easier today:
+  pkg install proot-distro
+  proot-distro install debian
+  proot-distro login debian
+
+Rustoot currently needs:
+  curl -fL -o rustoot .../rustoot-aarch64-linux-android
+  curl -fL -o librustoot_shim.so .../rustoot_shim-aarch64.so
+  export RUSTOOT_HOME=...
+  export RUSTOOT_LOADER=native
+  export RUSTOOT_FORCE_LOADER=1
+  export RUSTOOT_SHIM=...
+  ./rustoot install debian
+  ./rustoot run debian -- /bin/sh
+
+That is workable for testing, not for general users.
+
+Which is better?
+
+Use PRoot today for:
+- a working Debian/Ubuntu/Alpine environment on Termux
+- package management, threads, fork/exec, pipelines, arbitrary binaries
+- predictable compatibility
+- documentation and community support
+- cross-arch x86_64 via QEMU
+
+Use Rustoot today only for:
+- testing the native loader
+- simple same-arch glibc binaries
+- experimenting with a proot-free architecture
+- contributing to a potentially faster design
+
+Rustoot could become the better lightweight option later if it gains:
+- reliable thread and TLS support
+- fork/exec, signals, and dlopen
+- full syscall/path coverage
+- package-manager and real-workload testing
+- security hardening
+- benchmarks proving a performance advantage
+
+Honest ranking today:
+1. Production and daily use: PRoot
+2. Lightweight design potential: Rustoot, unproven
+3. Cross-arch x86_64 on aarch64: PRoot plus QEMU; Rustoot cannot do it natively
+
+Neither PRoot nor Rustoot is a security sandbox. Do not run untrusted rootfs
+images or untrusted binaries with either and call it isolated.
+
+Recommended direction
+
+If broad compatibility is the priority, pivot now:
+- make the guest-ld.so interpreter path the default for compatibility
+- implement a syscall/path-translation engine without depending on proot
+- keep the native loader as an optional whitelisted fast path
+- add automatic fallback and a compatibility test matrix
+
+If maximum speed for a narrow Debian/glibc workload is the priority:
+- continue the native loader
+- accept limited compatibility
+- publish benchmarks against PRoot before claiming a speed advantage
+
+In both cases, add aarch64 integration tests in CI, including real package
+manager and multi-process workloads.
