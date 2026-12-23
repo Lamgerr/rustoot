@@ -321,19 +321,12 @@ static mut DL_DEBUG: RDebug = RDebug {
     _pad2: 0,
     r_ldbase: 0,
 };
-#[export_name = "_dl_argv"]
 pub static mut EXPORT_DL_ARGV: *mut *mut std::ffi::c_char = core::ptr::null_mut();
-#[export_name = "_dl_argc"]
 pub static mut EXPORT_DL_ARGC: i32 = 0;
-#[export_name = "_dl_stack_end"]
 pub static mut EXPORT_DL_STACK_END: *mut std::ffi::c_void = core::ptr::null_mut();
-#[export_name = "_dl_platform"]
 pub static mut EXPORT_DL_PLATFORM: *const std::ffi::c_char = b"aarch64\0".as_ptr() as *const std::ffi::c_char;
-#[export_name = "_dl_pagesize"]
 pub static mut EXPORT_DL_PAGESIZE: usize = 4096;
-#[export_name = "_dl_tls_generation"]
 pub static mut EXPORT_TLS_GENERATION: usize = 1;
-#[export_name = "_dl_debug"]
 pub static mut EXPORT_DL_DEBUG: RDebug = RDebug {
     r_version: 1,
     _pad: 0,
@@ -343,34 +336,25 @@ pub static mut EXPORT_DL_DEBUG: RDebug = RDebug {
     _pad2: 0,
     r_ldbase: 0,
 };
-#[export_name = "__libc_stack_end"]
 pub static mut EXPORT_LIBC_STACK_END: *mut std::ffi::c_void = core::ptr::null_mut();
 
-#[export_name = "_dl_relocate_object"]
 pub unsafe extern "C" fn stub_relocate_object(_obj: *mut std::ffi::c_void) -> u32 {
     0 // already relocated by our loader
 }
-#[export_name = "_dl_fixup"]
 pub unsafe extern "C" fn stub_fixup(_map: *mut std::ffi::c_void, _reloc: usize) -> usize {
     0
 }
-#[export_name = "_dl_tlsdesc_return"]
 pub unsafe extern "C" fn stub_tlsdesc_return(arg: *const std::ffi::c_void) -> *const std::ffi::c_void {
     arg
 }
-#[export_name = "_dl_tlsdesc_undefweak"]
 pub unsafe extern "C" fn stub_tlsdesc_undefweak(_arg: *const std::ffi::c_void) -> *const std::ffi::c_void {
     core::ptr::null()
 }
-#[export_name = "_dl_tlsdesc_dynamic"]
 pub unsafe extern "C" fn stub_tlsdesc_dynamic(_desc: *const std::ffi::c_void) -> *const std::ffi::c_void {
     core::ptr::null()
 }
-#[export_name = "_dl_non_dynamic_init"]
 pub unsafe extern "C" fn stub_non_dynamic_init(_ptr: *mut std::ffi::c_void) {}
-#[export_name = "_dl_debug_state"]
 pub unsafe extern "C" fn stub_debug_state() {}
-#[export_name = "_dl_find_dso_for_object"]
 pub unsafe extern "C" fn stub_find_dso_for_object(addr: *const std::ffi::c_void) -> *mut std::ffi::c_void {
     unsafe {
         let table = &*TLS_OBJECTS;
@@ -403,7 +387,6 @@ fn tls_copy_templates(dst_tp: usize) {
     }
 }
 
-#[export_name = "_dl_allocate_tls_storage"]
 pub unsafe extern "C" fn stub_allocate_tls_storage() -> *mut std::ffi::c_void {
     unsafe {
         let total = TLS_TOTAL_SIZE + TLS_TCB_SIZE;
@@ -426,7 +409,6 @@ pub unsafe extern "C" fn stub_allocate_tls_storage() -> *mut std::ffi::c_void {
     }
 }
 
-#[export_name = "_dl_allocate_tls"]
 pub unsafe extern "C" fn stub_allocate_tls(tcb: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
     unsafe {
         let tp = tcb as usize;
@@ -436,7 +418,6 @@ pub unsafe extern "C" fn stub_allocate_tls(tcb: *mut std::ffi::c_void) -> *mut s
     }
 }
 
-#[export_name = "_dl_determine_tlsoffset"]
 pub unsafe extern "C" fn stub_determine_tlsoffset() -> usize {
     unsafe { TLS_TOTAL_SIZE }
 }
@@ -449,7 +430,6 @@ struct DlPhdrInfo {
     phnum: u16,
 }
 
-#[export_name = "_dl_iterate_phdr"]
 pub unsafe extern "C" fn stub_iterate_phdr(
     cb: unsafe extern "C" fn(*mut DlPhdrInfo, *mut std::ffi::c_void) -> i32,
     data: *mut std::ffi::c_void,
@@ -474,7 +454,6 @@ pub unsafe extern "C" fn stub_iterate_phdr(
 
 static mut TLS_PHDRS: Vec<(usize, *const std::ffi::c_char, usize, u16)> = Vec::new();
 
-#[export_name = "_dl_get_origin"]
 pub unsafe extern "C" fn stub_get_origin(result: *mut std::ffi::c_char, len: usize) -> i32 {
     unsafe {
         let origin = ORIGIN_DIR.as_deref().unwrap_or("");
@@ -489,7 +468,6 @@ pub unsafe extern "C" fn stub_get_origin(result: *mut std::ffi::c_char, len: usi
     }
 }
 
-#[export_name = "_dl_fini"]
 pub unsafe extern "C" fn stub_dl_fini() {
     unsafe {
         for &f in FINI_FUNCS.iter().rev() {
