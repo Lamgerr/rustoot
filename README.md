@@ -230,9 +230,9 @@ static/raw-binary prototype).
   `svc`) bypass the shim. `RUSTOOT_LOADER=trace` is the prototype for
   them: it translates a selected syscall set with `PTRACE_CONT` +
   `SECCOMP_RET_TRACE`. Current gaps: `getcwd` results still show host
-  paths, `openat2` is left to the Android SIGSYS emulation, and the
-  prototype scratch page is a reserved page below the tracee stack
-  (mmap injection is present as an experiment but falls back).
+  paths, and the prototype scratch page is a reserved page below the
+  tracee stack (mmap injection is present as an experiment but falls
+  back).
 - **Native ELF loader** (`RUSTOOT_LOADER=native`) remains experimental:
   the default path is guest `ld.so` + shim. Do not set `native` on a
   production Termux setup yet.
