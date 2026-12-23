@@ -536,14 +536,34 @@ fn align_up(x: usize, a: usize) -> usize {
     }
 }
 
-unsafe fn jump_to(entry: usize, sp: usize) -> ! {
+unsafe fn jump_to(entry: usize, sp: usize, argc: i32, argv: usize, envp: usize) -> ! {
     #[cfg(target_arch = "aarch64")]
-    core::arch::asm!("mov sp, x0", "mov x30, #0", "br x1", in("x0") sp, in("x1") entry, options(noreturn));
+    core::arch::asm!(
+        "mov sp, {sp}",
+        "mov x30, #0",
+        "br {entry}",
+        in("sp") sp,
+        in("entry") entry,
+        in("x0") argc,
+        in("x1") argv,
+        in("x2") envp,
+        options(noreturn)
+    );
     #[cfg(target_arch = "x86_64")]
-    core::arch::asm!("mov rsp, rax", "xor rbp, rbp", "jmp r11", in("rax") sp, in("r11") entry, options(noreturn));
+    core::arch::asm!(
+        "mov rsp, {sp}",
+        "xor rbp, rbp",
+        "jmp {entry}",
+        in("rsp") sp,
+        in("entry") entry,
+        in("rdi") argc,
+        in("rsi") argv,
+        in("rdx") envp,
+        options(noreturn)
+    );
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        let _ = (entry, sp);
+        let _ = (entry, sp, argc, argv, envp);
         unreachable!()
     }
 }
@@ -1139,7 +1159,10 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         let stack_slice = unsafe { core::slice::from_raw_parts(stack as *const u64, 8) };
         eprintln!("[native] stack[0..8]: {:?}", stack_slice);
     }
-    unsafe { jump_to(entry, stack) }
+    let argc = req.argv.len() as i32;
+    let argv_ptr = stack;
+    let envp_ptr = stack + 8 + (argc as usize + 1) * 8;
+    unsafe { jump_to(entry, stack, argc, argv_ptr, envp_ptr) }
     Ok(())
 }
 
