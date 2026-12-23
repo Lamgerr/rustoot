@@ -497,14 +497,19 @@ extern "C" fn sigsys_handler(
         if info.is_null() || uc.is_null() {
             return;
         }
-        let si = &*info;
-        // si_code == SYS_SECCOMP (1) for seccomp traps.
-        if si.si_code != 1 {
+        // Kernel siginfo layout: si_signo(0) si_errno(4) si_code(8),
+        // pad, si_call_addr(16), si_syscall(24), si_arch(28).
+        // (libc::siginfo_t does not expose si_syscall on Android.)
+        let base = info as *const u8;
+        let si_code = unsafe { *(base.add(8) as *const c_int) };
+        let si_syscall = unsafe { *(base.add(24) as *const c_int) } as i64;
+        let _ = &*info;
+        if si_code != 1 {
             libc::signal(libc::SIGSYS, libc::SIG_DFL);
             libc::raise(libc::SIGSYS);
             return;
         }
-        let nr = si.si_syscall as i64;
+        let nr = si_syscall;
         let fake: i64 = match nr {
             283 => 0,        // set_robust_list: pretend registered
             293 => -38,      // rseq: ENOSYS (glibc tolerates)
