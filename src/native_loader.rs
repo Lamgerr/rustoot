@@ -1160,12 +1160,12 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     // Install a SIGSEGV handler so a crashing constructor reports its fault
     // address instead of silently killing the loader; the constructor itself
     // still runs unprotected (we want it to either work or surface the bug).
-    extern "C" fn crash_handler(_signo: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) -> ! {
+    extern "C" fn crash_handler(_signo: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) -> ! {
         unsafe {
             if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
-                // aarch64 Linux siginfo_t: si_addr lives at offset 16.
                 let addr = *(info.add(4) as *const usize);
-                eprintln!("[native] SIGSEGV si_addr={:#x}", addr);
+                let pc = (*(ctx as *mut libc::ucontext_t)).uc_mcontext.pc;
+                eprintln!("[native] SIGSEGV si_addr={:#x} pc={:#x}", addr, pc);
             }
             unsafe { libc::_exit(139) };
         }
