@@ -19,7 +19,7 @@ rustoot snapshot restore debian before-upgrade --yes
 rustoot doctor
 ```
 
-> 📚 **Deep dive:** [`v0.5.0.md`](v0.5.0.md) and
+> 📚 **Deep dive:** [`v0.5.1.md`](v0.5.1.md) and
 > [`v0.3.1.md`](v0.3.1.md) document the design, benchmarks, and
 > limitations. [`CONCEPT.md`](CONCEPT.md) is the original
 > concept; [`APOLOGY.txt`](APOLOGY.txt) records why an earlier
@@ -72,7 +72,7 @@ namespace + OverlayFS engine automatically.
 Download the release pair (binary + shim must stay together):
 
 ```sh
-gh release download v0.5.0 -p 'rustoot-aarch64-linux-android' -p 'rustoot_shim-aarch64.so'
+gh release download v0.5.1 -p 'rustoot-aarch64-linux-android' -p 'rustoot_shim-aarch64.so'
 chmod +x rustoot-aarch64-linux-android
 ./rustoot-aarch64-linux-android --version
 ```
@@ -277,7 +277,7 @@ native **aarch64 Linux** integration job (mini rootfs fixture:
 `main`. Publishing a release is a step in the same workflow:
 
 ```sh
-git tag v0.5.0 && git push origin v0.5.0
+git tag v0.5.1 && git push origin v0.5.1
 # attaches rustoot-aarch64-linux-android + rustoot_shim-aarch64.so
 ```
 
