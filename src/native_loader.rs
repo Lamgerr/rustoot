@@ -299,9 +299,6 @@ fn map_object(obj: &mut Obj) -> Result<()> {
 // _dl_* provider surface (symbols glibc's libc expects from rtld)
 // ---------------------------------------------------------------------------
 
-static mut DL_ARGV: *mut *mut std::ffi::c_char = core::ptr::null_mut();
-static mut DL_ARGC: i32 = 0;
-static mut DL_STACK_END: *mut std::ffi::c_void = core::ptr::null_mut();
 static mut DL_PLATFORM: *const std::ffi::c_char = b"aarch64\0".as_ptr() as *const std::ffi::c_char;
 static mut DL_PAGESIZE: usize = 4096;
 static mut TLS_GENERATION: usize = 1;
@@ -523,6 +520,16 @@ fn provider_symbols() -> HashMap<String, usize> {
     add("_dl_iterate_phdr", stub_iterate_phdr as *const () as usize);
     add("_dl_get_origin", stub_get_origin as *const () as usize);
     add("_dl_fini", stub_dl_fini as *const () as usize);
+    // Variables glibc's libc reads from rtld (addresses supplied
+    // directly; no ELF exports needed from the loader binary).
+    add("_dl_argv", core::ptr::addr_of!(EXPORT_DL_ARGV) as usize);
+    add("_dl_argc", core::ptr::addr_of!(EXPORT_DL_ARGC) as usize);
+    add("_dl_stack_end", core::ptr::addr_of!(EXPORT_DL_STACK_END) as usize);
+    add("__libc_stack_end", core::ptr::addr_of!(EXPORT_LIBC_STACK_END) as usize);
+    add("_dl_platform", core::ptr::addr_of!(EXPORT_DL_PLATFORM) as usize);
+    add("_dl_pagesize", core::ptr::addr_of!(EXPORT_DL_PAGESIZE) as usize);
+    add("_dl_tls_generation", core::ptr::addr_of!(EXPORT_TLS_GENERATION) as usize);
+    add("_dl_debug", core::ptr::addr_of!(EXPORT_DL_DEBUG) as usize);
     m
 }
 
@@ -1119,7 +1126,6 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     unsafe {
         EXPORT_DL_STACK_END = stack as *mut std::ffi::c_void;
         EXPORT_LIBC_STACK_END = stack as *mut std::ffi::c_void;
-        DL_STACK_END = stack as *mut std::ffi::c_void;
     }
     let main_obj = &objects[0];
     let entry = main_obj.bias.wrapping_add(main_obj.entry as usize);
@@ -1236,8 +1242,6 @@ fn build_stack(req: &NativeRequest, objects: &[Obj]) -> Result<usize> {
         unsafe {
             EXPORT_DL_ARGV = (sp + 8) as *mut *mut std::ffi::c_char;
             EXPORT_DL_ARGC = req.argv.len() as i32;
-            DL_ARGV = (sp + 8) as *mut *mut std::ffi::c_char;
-            DL_ARGC = req.argv.len() as i32;
         }
         Ok(sp)
     }
