@@ -460,7 +460,6 @@ fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
                         };
                         words[i] = v as u64;
                     }
-                    let _ = ok;
                     let flags = words[0] | (words[4] & 0xff);
                     let stack_top = if words[6] != 0 {
                         words[5].wrapping_add(words[6])
