@@ -383,11 +383,56 @@ fn sup_wait(guest: i32, traced: bool, debug: bool) -> i32 {
                 const NR_RSEQ: i64 = 334;
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 const NR_RSEQ: i64 = 293;
+                // set_robust_list: swap nr to getpid (harmless success
+                // flow; pc-skip corrupts glibc's syscall wrapper).
+                // rseq/clone3/openat2: fabulate -ENOSYS + skip svc.
+                #[cfg(target_arch = "aarch64")]
+                const NR_GETPID: i64 = 172;
+                #[cfg(target_arch = "x86_64")]
+                const NR_GETPID: i64 = 39;
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                const NR_GETPID: i64 = 172;
                 let fake: Option<u64> = match nr {
-                    NR_ROBUST => Some(0),
+                    NR_ROBUST => None, // handled by nr-swap below
                     NR_RSEQ | 435 | 437 => Some((-38i64) as u64),
                     _ => None,
                 };
+                if nr == NR_ROBUST {
+                    regs.v[nr_i] = NR_GETPID as u64;
+                    let mut iov2 = libc::iovec {
+                        iov_base: &mut regs as *mut Regs as *mut c_void,
+                        iov_len: core::mem::size_of::<Regs>(),
+                    };
+                    let setr = unsafe {
+                        libc::ptrace(
+                            libc::PTRACE_SETREGSET,
+                            guest as libc::pid_t,
+                            1usize as *mut c_void,
+                            &mut iov2 as *mut libc::iovec as *mut c_void,
+                        )
+                    };
+                    if setr != 0 {
+                        unsafe {
+                            libc::ptrace(
+                                libc::PTRACE_CONT,
+                                guest as libc::pid_t,
+                                core::ptr::null_mut::<c_void>(),
+                                sig as *mut c_void,
+                            )
+                        };
+                        continue;
+                    }
+                    stop_pending = None;
+                    unsafe {
+                        libc::ptrace(
+                            libc::PTRACE_CONT,
+                            guest as libc::pid_t,
+                            core::ptr::null_mut::<c_void>(),
+                            core::ptr::null_mut::<c_void>(),
+                        )
+                    };
+                    continue;
+                }
                 if debug {
                     sup_log_dec("[trace] SIGSYS nr=", nr);
                 }

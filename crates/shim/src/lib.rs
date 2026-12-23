@@ -523,8 +523,19 @@ extern "C" fn sigsys_handler(
         const NR_RSEQ: i64 = 334;
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         const NR_RSEQ: i64 = 293;
+        let ctx = &mut *(uc as *mut libc::ucontext_t);
+        #[cfg(target_arch = "aarch64")]
+        const NR_GETPID: i64 = 172;
+        #[cfg(target_arch = "x86_64")]
+        const NR_GETPID: i64 = 39;
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        const NR_GETPID: i64 = 172;
+        if nr == NR_ROBUST {
+            // Swap to getpid; let the svc execute harmlessly.
+            ctx.uc_mcontext.regs[8] = NR_GETPID as u64;
+            return;
+        }
         let fake: i64 = match nr {
-            NR_ROBUST => 0,  // set_robust_list: pretend registered
             NR_RSEQ => -38,  // rseq: ENOSYS (glibc tolerates)
             435 => -38,      // clone3: ENOSYS (fall back to clone)
             437 => -38,      // openat2: ENOSYS (fall back to openat)
@@ -534,7 +545,6 @@ extern "C" fn sigsys_handler(
                 return;
             }
         };
-        let ctx = &mut *(uc as *mut libc::ucontext_t);
         ctx.uc_mcontext.regs[0] = fake as u64;
         // Skip the trapping instruction (svc on aarch64, syscall on x86_64).
         ctx.uc_mcontext.pc += if cfg!(target_arch = "x86_64") { 2 } else { 4 };
