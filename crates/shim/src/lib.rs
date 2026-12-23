@@ -1133,7 +1133,7 @@ unsafe fn script_interp(host: &str) -> Option<(String, Option<String>)> {
 }
 
 /// Minimal ELF PT_INTERP extraction (no_std, raw syscalls only).
-fn elf_interp(host_path: &str) -> Option<String> {
+unsafe fn elf_interp(host_path: &str) -> Option<String> {
     let head = read_head(host_path, 65536)?;
     if head.len() < 52 || &head[0..4] != b"\x7fELF" {
         return None;
@@ -1195,7 +1195,7 @@ fn elf_interp(host_path: &str) -> Option<String> {
 }
 
 /// Ensure <argv0_dir>/<basename> -> host_target symlink exists; return its path.
-fn ensure_argv0_link(guest_abs_path: &str, host_target: &str) -> String {
+unsafe fn ensure_argv0_link(guest_abs_path: &str, host_target: &str) -> String {
     let base = guest_abs_path.rsplit('/').next().unwrap_or("prog");
     let dir = env_get("RUSTOOT_ARGV0_DIR").unwrap_or_else(|| {
         let root = rootfs();
