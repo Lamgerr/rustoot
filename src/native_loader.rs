@@ -379,6 +379,10 @@ core::arch::global_asm!(
     "str x19, [sp, #24]",
     "sub x20, x20, #1",
     "str x20, [sp, #32]",
+    "ldr x0, [x22]",
+    "add x1, x22, #8",
+    "add x2, x1, x0, lsl #3",
+    "add x2, x2, #8",
     "blr x24",
     "b 1b",
     "2:",
@@ -1609,8 +1613,8 @@ fn build_stack(req: &NativeRequest, objects: &[Obj]) -> Result<usize> {
             (13, req.guest_gid as u64),                                   // AT_GID
             (14, req.guest_gid as u64),                                   // AT_EGID
             (16, hwcap),                                                  // AT_HWCAP
-            (23, random_ptr as u64),                                      // AT_RANDOM
-            (25, platform_ptr as u64),                                    // AT_PLATFORM
+            (25, random_ptr as u64),                                      // AT_RANDOM
+            (15, platform_ptr as u64),                                    // AT_PLATFORM
             (26, 100),                                                    // AT_CLKTCK
             (31, execfn_ptr as u64),                                      // AT_EXECFN
             (0, 0),                                                       // AT_NULL
