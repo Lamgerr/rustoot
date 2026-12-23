@@ -1209,7 +1209,7 @@ unsafe fn execve_translated(
         }
         let argv_ptrs: Vec<*const c_char> = new_argv.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
         let env_ptrs: Vec<*const c_char> = env_owned.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
-        return raw_syscall4(libc::SYS_execve as i64, CString::new(resolve_final_host(&interp_bin.2)).unwrap().as_ptr() as usize, argv_ptrs.as_ptr() as usize, env_ptrs.as_ptr() as usize) as c_int;
+        return raw_syscall4(libc::SYS_execve as i64, CString::new(resolve_final_host(&interp_bin.2)).unwrap().as_ptr() as usize, argv_ptrs.as_ptr() as usize, env_ptrs.as_ptr() as usize, 0) as c_int;
     }
 
     // Regular binary: exec the host path. argv/envp owned copies keep
@@ -1218,7 +1218,7 @@ unsafe fn execve_translated(
     let _ = root;
     let argv_ptrs: Vec<*const c_char> = argv_owned.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
     let env_ptrs: Vec<*const c_char> = env_owned.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
-    raw_syscall4(libc::SYS_execve as i64, prog_c.as_ptr() as usize, argv_ptrs.as_ptr() as usize, env_ptrs.as_ptr() as usize) as c_int
+    raw_syscall4(libc::SYS_execve as i64, prog_c.as_ptr() as usize, argv_ptrs.as_ptr() as usize, env_ptrs.as_ptr() as usize, 0) as c_int
 }
 
 /// For script interpreters: (guest argv0 name, optional arg, host path).
