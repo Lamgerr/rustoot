@@ -254,11 +254,13 @@ fn map_object(obj: &mut Obj) -> Result<()> {
         if ph.p_flags & 1 != 0 {
             prot |= libc::PROT_EXEC;
         }
+        // Map writable first (final prot applied via mprotect after
+        // copying file bytes - copying into PROT_EXEC pages faults).
         let r = unsafe {
             libc::mmap(
                 seg_addr as *mut libc::c_void,
                 seg_len,
-                prot,
+                libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
                 -1,
                 0,
@@ -281,6 +283,9 @@ fn map_object(obj: &mut Obj) -> Result<()> {
                     copy_len,
                 )
             };
+        }
+        unsafe {
+            libc::mprotect(seg_addr as *mut libc::c_void, seg_len, prot);
         }
         if ph.p_type == PT_TLS {
             obj.tls = Some(TlsInfo {
