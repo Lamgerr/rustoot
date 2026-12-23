@@ -1120,6 +1120,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
             }
         }
     }
+    }
 
     // ---- initial stack -----------------------------------------------------
     if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] inits done, building stack"); }
