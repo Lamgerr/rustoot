@@ -238,13 +238,13 @@ fn wait_traced(pid: i32) -> i32 {
                 _ => return 1,
             }
         }
-        if unsafe { libc::WIFEXITED(status) } != 0 {
+        if unsafe { libc::WIFEXITED(status) } {
             return unsafe { libc::WEXITSTATUS(status) };
         }
-        if unsafe { libc::WIFSIGNALED(status) } != 0 {
+        if unsafe { libc::WIFSIGNALED(status) } {
             return 128 + unsafe { libc::WTERMSIG(status) };
         }
-        if unsafe { libc::WIFSTOPPED(status) } == 0 {
+        if !unsafe { libc::WIFSTOPPED(status) } {
             continue;
         }
         let sig = unsafe { libc::WSTOPSIG(status) };
