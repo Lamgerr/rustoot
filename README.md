@@ -72,18 +72,23 @@ namespace + OverlayFS engine automatically.
 Download the release pair (binary + shim must stay together):
 
 ```sh
-gh release download v0.5.1 -p 'rustoot-aarch64-linux-android' -p 'rustoot_shim-aarch64.so'
+gh release download v0.5.2 -p 'rustoot-aarch64-linux-android' -p 'rustoot_shim-aarch64.so'
 chmod +x rustoot-aarch64-linux-android
 ./rustoot-aarch64-linux-android --version
+
+# Make `rustoot` available globally (Termux: $PREFIX/bin, else ~/.local/bin)
+./rustoot-aarch64-linux-android setup
+rustoot --version
 ```
 
 Install and run a distro:
 
 ```sh
-./rustoot-aarch64-linux-android install alpine
-./rustoot-aarch64-linux-android login alpine
-./rustoot-aarch64-linux-android run alpine -- /bin/sh -c 'cat /etc/os-release'
-./rustoot-aarch64-linux-android run debian -- /bin/bash -c 'dpkg --print-architecture'
+rustoot install alpine
+rustoot login alpine
+rustoot run alpine -- /bin/sh -c 'cat /etc/os-release'
+rustoot run debian -- /bin/bash -c 'dpkg --print-architecture'
+rustoot run debian -- apt update
 ```
 
 > The loader finds `librustoot_shim.so` next to the binary (the release
@@ -277,7 +282,7 @@ native **aarch64 Linux** integration job (mini rootfs fixture:
 `main`. Publishing a release is a step in the same workflow:
 
 ```sh
-git tag v0.5.1 && git push origin v0.5.1
+git tag v0.5.2 && git push origin v0.5.2
 # attaches rustoot-aarch64-linux-android + rustoot_shim-aarch64.so
 ```
 

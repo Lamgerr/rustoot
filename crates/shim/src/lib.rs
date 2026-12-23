@@ -31,7 +31,7 @@ use alloc::{format, vec};
 use core::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 type ModeT = u32;
 
@@ -1273,6 +1273,226 @@ pub unsafe extern "C" fn linkat(olddirfd: c_int, oldpath: *const c_char, newdirf
     raw_ret(raw_syscall5(libc::SYS_linkat as i64, libc::AT_FDCWD as usize, ha.as_ptr() as usize, libc::AT_FDCWD as usize, hb.as_ptr() as usize, flags as usize))
 }
 
+// Ownership changes are emulated; the guest runs as an unprivileged
+// host user. Mode changes operate on the real rootfs fd.
+#[no_mangle]
+pub unsafe extern "C" fn fchown(fd: c_int, owner: u32, group: u32) -> c_int {
+    let _ = (fd, owner, group);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fchmod(fd: c_int, mode: ModeT) -> c_int {
+    raw_ret(raw_syscall4(libc::SYS_fchmod as i64, fd as usize, mode as usize, 0, 0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn chmod(path: *const c_char, mode: ModeT) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, libc::AT_FDCWD);
+    raw_ret(raw_syscall4(libc::SYS_fchmodat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, mode as usize, 0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fchmodat(dirfd: c_int, path: *const c_char, mode: ModeT, flags: c_int) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, dirfd);
+    raw_ret(raw_syscall4(libc::SYS_fchmodat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, mode as usize, flags as usize))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn truncate(path: *const c_char, length: i64) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, libc::AT_FDCWD);
+    raw_ret(raw_syscall4(libc::SYS_truncate as i64, h.as_ptr() as usize, length as usize, 0, 0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn truncate64(path: *const c_char, length: i64) -> c_int {
+    truncate(path, length)
+}
+
+unsafe fn tv_to_ts(t: &libc::timeval) -> libc::timespec {
+    libc::timespec { tv_sec: t.tv_sec as _, tv_nsec: (t.tv_usec as i64) * 1000 }
+}
+
+unsafe fn timevals_to_ts(times: *const libc::timeval, out: &mut [libc::timespec; 2]) -> *const libc::timespec {
+    if times.is_null() {
+        return core::ptr::null();
+    }
+    out[0] = tv_to_ts(&*times);
+    out[1] = tv_to_ts(&*times.add(1));
+    out.as_ptr()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn utimensat(dirfd: c_int, path: *const c_char, times: *const libc::timespec, flags: c_int) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, dirfd);
+    raw_ret(raw_syscall4(libc::SYS_utimensat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, times as usize, flags as usize))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn utimes(path: *const c_char, times: *const libc::timeval) -> c_int {
+    let mut v = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
+    let ts = timevals_to_ts(times, &mut v);
+    utimensat(libc::AT_FDCWD, path, ts, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lutimes(path: *const c_char, times: *const libc::timeval) -> c_int {
+    let mut v = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
+    let ts = timevals_to_ts(times, &mut v);
+    utimensat(libc::AT_FDCWD, path, ts, libc::AT_SYMLINK_NOFOLLOW)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn futimesat(dirfd: c_int, path: *const c_char, times: *const libc::timeval) -> c_int {
+    let mut v = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
+    let ts = timevals_to_ts(times, &mut v);
+    utimensat(dirfd, path, ts, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn futimens(fd: c_int, times: *const libc::timespec) -> c_int {
+    raw_ret(raw_syscall4(libc::SYS_utimensat as i64, fd as usize, 0, times as usize, 0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn utime(path: *const c_char, times: *const libc::utimbuf) -> c_int {
+    let mut v = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
+    let ts = if times.is_null() {
+        core::ptr::null()
+    } else {
+        v[0] = libc::timespec { tv_sec: (*times).actime as _, tv_nsec: 0 };
+        v[1] = libc::timespec { tv_sec: (*times).modtime as _, tv_nsec: 0 };
+        v.as_ptr()
+    };
+    utimensat(libc::AT_FDCWD, path, ts, 0)
+}
+
+/// mkstemp without calling the guest libc: temp files must land in
+/// the rootfs, and glibc's implementation can bypass our open wrapper.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+const TEMP_CHARS: &[u8; 62] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+unsafe fn mkstemp_impl(template: *mut c_char, suffixlen: usize, flags: c_int) -> c_int {
+    let Some(guest) = cstr(template) else { return -1 };
+    let Some(pos) = guest.find("XXXXXX") else {
+        set_errno(libc::EINVAL);
+        return -1;
+    };
+    let suffix_start = pos + 6;
+    if suffix_start + suffixlen > guest.len() {
+        set_errno(libc::EINVAL);
+        return -1;
+    }
+    let suffix = &guest[suffix_start..suffix_start + suffixlen];
+    let mut seed = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ^ ((libc::getpid() as u64) << 32)
+        ^ 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..128 {
+        let mut rand = [0u8; 6];
+        for b in &mut rand {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *b = TEMP_CHARS[(seed as usize) % TEMP_CHARS.len()];
+        }
+        let mut cand = String::with_capacity(guest.len());
+        cand.push_str(&guest[..pos]);
+        cand.push_str(core::str::from_utf8_unchecked(&rand));
+        cand.push_str(suffix);
+        let host = to_host(&guest_abs(&cand, libc::AT_FDCWD));
+        let hc = match CString::new(host) { Ok(c) => c, Err(_) => return -1 };
+        let fd = raw_syscall4(
+            libc::SYS_openat as i64,
+            libc::AT_FDCWD as usize,
+            hc.as_ptr() as usize,
+            (flags | libc::O_CREAT | libc::O_EXCL | libc::O_RDWR) as usize,
+            0o600,
+        );
+        if fd >= 0 {
+            let dst = template as *mut u8;
+            core::ptr::copy_nonoverlapping(rand.as_ptr(), dst.add(pos), 6);
+            return fd as c_int;
+        }
+        let e = (-fd) as c_int;
+        if e != libc::EEXIST {
+            set_errno(e);
+            return -1;
+        }
+    }
+    set_errno(libc::EEXIST);
+    -1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mkstemp(template: *mut c_char) -> c_int {
+    mkstemp_impl(template, 0, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mkstemp64(template: *mut c_char) -> c_int {
+    mkstemp(template)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mkdtemp(template: *mut c_char) -> *mut c_char {
+    let Some(guest) = cstr(template) else { return core::ptr::null_mut() };
+    let Some(pos) = guest.find("XXXXXX") else { return core::ptr::null_mut() };
+    let mut seed = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ^ ((libc::getpid() as u64) << 32);
+    for _ in 0..128 {
+        let mut rand = [0u8; 6];
+        for b in &mut rand {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *b = TEMP_CHARS[(seed as usize) % TEMP_CHARS.len()];
+        }
+        let mut cand = String::with_capacity(guest.len());
+        cand.push_str(&guest[..pos]);
+        cand.push_str(core::str::from_utf8_unchecked(&rand));
+        cand.push_str(&guest[pos + 6..]);
+        let host = to_host(&guest_abs(&cand, libc::AT_FDCWD));
+        let hc = match CString::new(host) { Ok(c) => c, Err(_) => return core::ptr::null_mut() };
+        let r = raw_syscall4(libc::SYS_mkdirat as i64, libc::AT_FDCWD as usize, hc.as_ptr() as usize, 0o700, 0);
+        if r == 0 {
+            let dst = template as *mut u8;
+            core::ptr::copy_nonoverlapping(rand.as_ptr(), dst.add(pos), 6);
+            return template;
+        }
+        let e = (-r) as c_int;
+        if e != libc::EEXIST {
+            set_errno(e);
+            return core::ptr::null_mut();
+        }
+    }
+    set_errno(libc::EEXIST);
+    core::ptr::null_mut()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mkostemp(template: *mut c_char, flags: c_int) -> c_int {
+    mkstemp_impl(template, 0, flags)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mkostemp64(template: *mut c_char, flags: c_int) -> c_int {
+    mkostemp(template, flags)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mkstemps(template: *mut c_char, suffixlen: c_int) -> c_int {
+    mkstemp_impl(template, suffixlen as usize, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mkostemps(template: *mut c_char, suffixlen: c_int, flags: c_int) -> c_int {
+    mkstemp_impl(template, suffixlen as usize, flags)
+}
+
 // ---------------------------------------------------------------------------
 // readlink / opendir / chdir / getcwd
 // ---------------------------------------------------------------------------
@@ -1479,7 +1699,12 @@ unsafe fn ensure_argv0_link(guest_abs_path: &str, host_target: &str) -> String {
             None => "/tmp/.rustoot-argv0".to_string(),
         }
     });
-    let link = format!("{}/{base}", dir.trim_end_matches('/'));
+    let dir_c = CString::new(dir.clone()).unwrap_or_default();
+    let _ = raw_syscall4(libc::SYS_mkdirat as i64, libc::AT_FDCWD as usize, dir_c.as_ptr() as usize, 0o755, 0);
+    let pid_dir = format!("{}/{}", dir.trim_end_matches('/'), libc::getpid());
+    let link = format!("{pid_dir}/{base}");
+    let pid_c = CString::new(pid_dir.clone()).unwrap_or_default();
+    let _ = raw_syscall4(libc::SYS_mkdirat as i64, libc::AT_FDCWD as usize, pid_c.as_ptr() as usize, 0o755, 0);
     if raw_access(&link, libc::F_OK) {
         // Verify it points at our target; recreate if stale (best effort).
         let cur = real_readlink_str(&link).unwrap_or_default();
@@ -1487,7 +1712,6 @@ unsafe fn ensure_argv0_link(guest_abs_path: &str, host_target: &str) -> String {
             return link;
         }
     }
-    let _ = raw_syscall4(libc::SYS_mkdirat as i64, libc::AT_FDCWD as usize, dir.as_ptr() as usize, 0o755, 0);
     let target_c = CString::new(host_target).unwrap_or_default();
     let link_c = CString::new(link.clone()).unwrap_or_default();
     let _ = raw_syscall4(libc::SYS_unlinkat as i64, libc::AT_FDCWD as usize, link_c.as_ptr() as usize, 0, 0);
@@ -1519,6 +1743,12 @@ unsafe fn exec_program(
             let file_arg = ensure_argv0_link(guest_abs_path, host_path);
             let mut argv2: Vec<CString> = Vec::new();
             argv2.push(CString::new(interp_guest.clone()).unwrap());
+            // glibc's ld.so accepts --argv0; without it the guest sees the
+            // host .argv0 symlink as $0 instead of the guest path.
+            if interp_guest.contains("ld-linux") || interp_guest.contains("ld64") {
+                argv2.push(CString::new("--argv0").unwrap());
+                argv2.push(argv_owned.first().cloned().unwrap_or_else(|| CString::new(guest_abs_path).unwrap()));
+            }
             argv2.push(CString::new(file_arg).unwrap());
             for a in argv_owned.iter().skip(1) {
                 argv2.push(a.clone());
@@ -1588,6 +1818,14 @@ unsafe fn execve_translated(
             i += 1;
         }
     }
+    let exec_base = guest_abs_path.rsplit('/').next().unwrap_or("");
+    if exec_base == "ldconfig" && !argv_owned.iter().any(|a| a.to_string_lossy().starts_with("-C")) {
+        // ldconfig's default cache path is the host /etc; point it at the
+        // guest cache so unprivileged dpkg postinst hooks can succeed.
+        argv_owned.push(CString::new("-C").unwrap());
+        argv_owned.push(CString::new(format!("{}/etc/ld.so.cache", rootfs())).unwrap());
+    }
+
     // Preserve loader-critical vars even if the caller handed us a
     // sanitized envp (sudo-style env clearing must not drop the shim).
     for key in ["LD_PRELOAD", "LD_LIBRARY_PATH", "RUSTOOT_ROOTFS", "RUSTOOT_GUEST_CWD", "RUSTOOT_GUEST_UID", "RUSTOOT_GUEST_GID", "RUSTOOT_HOST_HOME"] {
@@ -1950,6 +2188,72 @@ pub unsafe extern "C" fn fchownat(dirfd: c_int, path: *const c_char, uid: u32, g
         return (*real)(dirfd, h.as_ptr(), uid, gid, flags);
     }
     0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn statfs(path: *const c_char, buf: *mut libc::statfs) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, libc::AT_FDCWD);
+    raw_ret(raw_syscall4(libc::SYS_statfs as i64, h.as_ptr() as usize, buf as usize, 0, 0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn statfs64(path: *const c_char, buf: *mut libc::statfs) -> c_int {
+    statfs(path, buf)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fstatfs(fd: c_int, buf: *mut libc::statfs) -> c_int {
+    raw_ret(raw_syscall4(libc::SYS_fstatfs as i64, fd as usize, buf as usize, 0, 0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fstatfs64(fd: c_int, buf: *mut libc::statfs) -> c_int {
+    fstatfs(fd, buf)
+}
+
+unsafe fn copy_statvfs(dst: *mut libc::statvfs, src: &libc::statfs) {
+    (*dst).f_bsize = src.f_bsize as _;
+    (*dst).f_frsize = src.f_frsize as _;
+    (*dst).f_blocks = src.f_blocks as _;
+    (*dst).f_bfree = src.f_bfree as _;
+    (*dst).f_bavail = src.f_bavail as _;
+    (*dst).f_files = src.f_files as _;
+    (*dst).f_ffree = src.f_ffree as _;
+    (*dst).f_favail = src.f_ffree as _;
+    (*dst).f_fsid = 0;
+    (*dst).f_flag = 0;
+    (*dst).f_namemax = src.f_namelen as _;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn statvfs(path: *const c_char, buf: *mut libc::statvfs) -> c_int {
+    let mut st: libc::statfs = core::mem::zeroed();
+    let r = statfs(path, &mut st);
+    if r == 0 {
+        copy_statvfs(buf, &st);
+    }
+    r
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn statvfs64(path: *const c_char, buf: *mut libc::statvfs) -> c_int {
+    statvfs(path, buf)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fstatvfs(fd: c_int, buf: *mut libc::statvfs) -> c_int {
+    let mut st: libc::statfs = core::mem::zeroed();
+    let r = fstatfs(fd, &mut st);
+    if r == 0 {
+        copy_statvfs(buf, &st);
+    }
+    r
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fstatvfs64(fd: c_int, buf: *mut libc::statvfs) -> c_int {
+    fstatvfs(fd, buf)
 }
 
 // ---------------------------------------------------------------------------

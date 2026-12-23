@@ -74,6 +74,7 @@ async fn real_main() -> Result<i32> {
 
     match args.command {
         Command::Install(a) => cmd_install(&paths, &cfg, a).await,
+        Command::Setup { prefix, force } => cmd_setup(prefix.as_deref(), force),
         Command::Run(a) => cmd_run(&paths, &cfg, a).await,
         Command::Login(a) => cmd_run(&paths, &cfg, a).await,
         Command::List => cmd_list(&paths),
@@ -110,6 +111,62 @@ fn init_logging(verbose: u8) {
         }
     }
     let _ = builder.try_init();
+}
+
+// ---------------------------------------------------------------------------
+// setup / global command
+// ---------------------------------------------------------------------------
+
+fn cmd_setup(prefix_arg: Option<&str>, force: bool) -> Result<i32> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let exe = std::env::current_exe().context("locating the running rustoot binary")?;
+    let shim = elfload::find_shim()
+        .ok_or_else(|| anyhow::anyhow!(engine_loader::shim_required_error()))?;
+    let prefix = match prefix_arg {
+        Some(p) => PathBuf::from(p),
+        None => match std::env::var_os("PREFIX") {
+            Some(p) if !p.is_empty() => PathBuf::from(p),
+            _ => std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".local"))
+                .ok_or_else(|| anyhow::anyhow!("cannot determine install prefix; pass --prefix"))?,
+        },
+    };
+    let bin_dir = prefix.join("bin");
+    let lib_dir = prefix.join("lib/rustoot");
+    std::fs::create_dir_all(&bin_dir)?;
+    std::fs::create_dir_all(&lib_dir)?;
+    let exe_dst = bin_dir.join("rustoot");
+    let shim_dst = lib_dir.join("librustoot_shim.so");
+
+    let copy = |src: &Path, dst: &Path| -> Result<()> {
+        if src == dst {
+            return Ok(());
+        }
+        if dst.exists() && !force {
+            anyhow::bail!("{} already exists (use --force to overwrite)", dst.display());
+        }
+        let tmp = dst.with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::copy(src, &tmp).with_context(|| format!("copying {} -> {}", src.display(), tmp.display()))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(&tmp, dst).with_context(|| format!("installing {}", dst.display()))?;
+        Ok(())
+    };
+    copy(&exe, &exe_dst)?;
+    copy(&shim, &shim_dst)?;
+
+    println!("Installed rustoot:");
+    println!("  binary: {}", exe_dst.display());
+    println!("  shim  : {}", shim_dst.display());
+    let path = std::env::var("PATH").unwrap_or_default();
+    if !path.split(':').any(|p| Path::new(p) == bin_dir) {
+        println!();
+        println!("Add this to your shell profile, then reopen the shell:");
+        println!("  export PATH=\"{}:$PATH\"", bin_dir.display());
+    }
+    println!();
+    println!("Try: rustoot list");
+    Ok(0)
 }
 
 // ---------------------------------------------------------------------------

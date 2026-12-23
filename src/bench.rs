@@ -185,6 +185,9 @@ fn command_for(mode: &str, distro: &str, argv: &[&str], baseline: Option<&str>) 
             c.arg(a);
         }
         c.env("RUSTOOT_LOADER", mode);
+        if mode == "trace" {
+            c.env("RUSTOOT_TRACE_DYNAMIC", "1");
+        }
         c
     }
 }

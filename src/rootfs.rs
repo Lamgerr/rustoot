@@ -275,7 +275,31 @@ pub fn seed_rootfs(rootfs: &Path) -> Result<Vec<String>> {
     }
 
     seed_passwd(rootfs, &mut actions)?;
+    seed_apt_conf(rootfs, &mut actions)?;
     Ok(actions)
+}
+
+fn seed_apt_conf(rootfs: &Path, actions: &mut Vec<String>) -> Result<()> {
+    if !rootfs.join("etc/apt").is_dir() {
+        return Ok(());
+    }
+    let dir = rootfs.join("etc/apt/apt.conf.d");
+    std::fs::create_dir_all(&dir)?;
+    let conf = dir.join("99rustoot");
+    if conf.exists() {
+        return Ok(());
+    }
+    // Debian/Ubuntu package indexes no longer fit apt's 24 MiB default
+    // mmap cache; without this `apt update` dies after downloading.
+    let mut text = String::from(
+        "APT::Cache-Start \"268435456\";\nAPT::Cache-Grow \"67108864\";\nAcquire::Retries \"3\";\n",
+    );
+    if !rootfs.join("usr/bin/xz").exists() {
+        text.push_str("Acquire::CompressionTypes::xz \"false\";\n");
+    }
+    write_regular(&conf, &text)?;
+    actions.push("wrote /etc/apt/apt.conf.d/99rustoot".into());
+    Ok(())
 }
 
 fn default_resolv() -> &'static str {

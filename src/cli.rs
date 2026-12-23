@@ -26,6 +26,16 @@ pub struct Cli {
 pub enum Command {
     /// Download, verify and install a distro rootfs.
     Install(InstallArgs),
+    /// Install the rustoot binary and shim into PATH (Termux $PREFIX/bin
+    /// or ~/.local/bin), making `rustoot` available globally.
+    Setup {
+        /// Installation prefix (default: $PREFIX, else $HOME/.local).
+        #[arg(long, value_name = "DIR")]
+        prefix: Option<String>,
+        /// Overwrite an existing installation.
+        #[arg(long)]
+        force: bool,
+    },
     /// Run a command in a distro (or a login shell with no command).
     Run(RunArgs),
     /// Open an interactive login shell in a distro.

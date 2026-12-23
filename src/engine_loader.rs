@@ -51,13 +51,24 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
     if let Ok(home) = std::env::var("HOME") {
         cmd_env.push(("RUSTOOT_HOST_HOME".into(), home));
     }
+    for key in ["RUSTOOT_SHIM_DEBUG", "RUSTOOT_NATIVE_DEBUG"] {
+        if let Ok(v) = std::env::var(key) {
+            cmd_env.push((key.into(), v));
+        }
+    }
 
     // Mode selection: interp+shim (guest ld.so) is the default: broad
     // compatibility and ~zero per-syscall ptrace stops.
     // RUSTOOT_LOADER=native opts into the experimental custom loader.
     // RUSTOOT_LOADER=trace selects the selective seccomp-TRACE engine.
     let loader_env = std::env::var("RUSTOOT_LOADER").unwrap_or_default();
-    let trace_mode = loader_env == "trace";
+    // The TRACE engine cannot translate every path a dynamic glibc
+    // program needs; keep it for static binaries unless the user
+    // explicitly opts in to the experimental dynamic path.
+    let trace_requested = loader_env == "trace";
+    let trace_dynamic = std::env::var_os("RUSTOOT_TRACE_DYNAMIC").is_some();
+    let trace_mode = trace_requested
+        && (matches!(&plan.kind, PlanKind::Static) || trace_dynamic);
     let is_musl = is_musl_plan(&plan);
     let want_native = !is_musl
         && !matches!(plan.kind, PlanKind::Static)
@@ -172,11 +183,6 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
         .join(req.guest_cwd.trim_start_matches('/'));
     let _ = std::fs::create_dir_all(&cwd_host);
 
-    if let Some(nr) = &native_req {
-        if std::env::var_os("RUSTOOT_DEBUG").is_some() {
-            eprintln!("[engine_loader] native_req.argv = {:?}, guest_prog = {:?}", nr.argv, nr.guest_prog);
-        }
-    }
     crate::engine::spawn_supervised(&plan.host_program, &plan.argv, &cmd_env, &cwd_host, &req.seccomp, native_req, trace_cfg).await
 }
 

@@ -323,7 +323,12 @@ fn plan_guest(rootfs: &Path, guest_prog: &str, argv: &[String]) -> Result<ExecPl
             // follows it host-side to the real file; ld.so opens it
             // the same way and the guest sees the right argv0.
             let file_arg = argv0_symlink(rootfs, guest_prog, &host_prog);
-            let mut new_argv: Vec<String> = vec![guest_prog.to_string(), file_arg.display().to_string()];
+            let mut new_argv: Vec<String> = vec![guest_prog.to_string()];
+            if interp_guest.contains("ld-linux") || interp_guest.contains("ld64") {
+                new_argv.push("--argv0".into());
+                new_argv.push(guest_prog.to_string());
+            }
+            new_argv.push(file_arg.display().to_string());
             new_argv.extend(argv.iter().skip(1).cloned());
             Ok(ExecPlan {
                 kind: PlanKind::Dynamic {
@@ -348,7 +353,7 @@ fn argv0_symlink(rootfs: &Path, guest_prog: &str, host_prog: &Path) -> PathBuf {
     let Some(dist) = rootfs.parent() else {
         return host_prog.to_path_buf();
     };
-    let dir = dist.join(".argv0");
+    let dir = dist.join(".argv0").join(std::process::id().to_string());
     if std::fs::create_dir_all(&dir).is_err() {
         return host_prog.to_path_buf();
     }
@@ -554,6 +559,10 @@ pub fn find_shim() -> Option<PathBuf> {
                     return Some(cand);
                 }
             }
+            let installed = dir.join("../lib/rustoot/librustoot_shim.so");
+            if installed.is_file() {
+                return Some(installed);
+            }
         }
     }
     if let Ok(prefix) = std::env::var("PREFIX") {
@@ -561,6 +570,16 @@ pub fn find_shim() -> Option<PathBuf> {
         if cand.is_file() {
             return Some(cand);
         }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let cand = Path::new(&home).join(".local/lib/rustoot/librustoot_shim.so");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let system = Path::new("/usr/local/lib/rustoot/librustoot_shim.so");
+    if system.is_file() {
+        return Some(system.to_path_buf());
     }
     let termux = Path::new("/data/data/com.termux/files/usr/lib/rustoot/librustoot_shim.so");
     if termux.is_file() {
@@ -697,11 +716,15 @@ mod tests {
         let plan = plan(&rootfs, &["prog".to_string(), "arg1".to_string()], "/").unwrap();
         assert!(matches!(plan.kind, PlanKind::Dynamic { .. }));
         assert_eq!(plan.argv[0], "/bin/prog");
-        // argv[1] is the per-distro argv0 symlink (basename prog).
-        assert!(plan.argv[1].ends_with("prog"), "argv1={}", plan.argv[1]);
-        let link_target = std::fs::read_link(&plan.argv[1]).unwrap();
+        let file_idx = plan
+            .argv
+            .iter()
+            .position(|a| a.contains(".argv0") && a.ends_with("/prog"))
+            .expect("argv0 symlink path");
+        assert!(plan.argv.contains(&"--argv0".to_string()));
+        let link_target = std::fs::read_link(&plan.argv[file_idx]).unwrap();
         assert!(link_target.to_string_lossy().ends_with("bin/prog"));
-        assert_eq!(plan.argv[2], "arg1");
+        assert_eq!(plan.argv[file_idx + 1], "arg1");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
