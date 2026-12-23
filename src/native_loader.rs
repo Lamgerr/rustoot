@@ -789,7 +789,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     };
     let tls_region = unsafe {
         libc::mmap(
-            tls_fixed_addr.unwrap_or(core::ptr::null_mut()) as *mut libc::c_void,
+            tls_fixed_addr.unwrap_or(0) as *mut libc::c_void,
             tls_region_len,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS
@@ -1152,7 +1152,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     if !skip_inits {
     for oi in (0..objects.len()).rev() {
         if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
-            eprintln!("[native] init loop obj={oi} path={}", oi=oi, path=objects[oi].guest_path);
+            eprintln!("[native] init loop obj={oi} path={path}", oi=oi, path=objects[oi].guest_path);
         }
         let elf = objects[oi].parse()?;
         let bias = objects[oi].bias;
