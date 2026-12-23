@@ -1157,14 +1157,21 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     let skip_inits = std::env::var_os("RUSTOOT_NATIVE_NO_INIT").is_some();
     if !skip_inits {
     // Install SIGSEGV handler so crashing constructors are skipped
-    static mut CRASH_JMP: libc::sigjmp_buf = unsafe { core::mem::zeroed() };
+    type SigjmpBuf = [u8; 256];
+    static mut CRASH_JMP: SigjmpBuf = unsafe { core::mem::zeroed() };
     static mut CRASH_ACTIVE: bool = false;
+    extern "C" {
+        fn sigsetjmp(buf: *mut u8, savesigs: libc::c_int) -> libc::c_int;
+        fn siglongjmp(buf: *mut u8, val: libc::c_int) -> !;
+    }
     extern "C" fn crash_handler(_signo: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) -> ! {
         unsafe {
             if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
-                eprintln!("[native] SIGSEGV si_addr={:#x}", (*info).si_addr as usize);
+                // aarch64 Linux siginfo_t: si_addr lives at offset 16.
+                let addr = *(info.add(4) as *const usize);
+                eprintln!("[native] SIGSEGV si_addr={:#x}", addr);
             }
-            if CRASH_ACTIVE { libc::siglongjmp(&mut CRASH_JMP, 1); }
+            if CRASH_ACTIVE { siglongjmp(&mut CRASH_JMP as *mut SigjmpBuf as *mut u8, 1); }
         }
         unsafe { libc::_exit(139) };
     }
@@ -1193,7 +1200,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                         let fun: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
                         unsafe {
                             CRASH_ACTIVE = true;
-                            if libc::sigsetjmp(&mut CRASH_JMP, 1) == 0 {
+                            if sigsetjmp(&mut CRASH_JMP as *mut SigjmpBuf as *mut u8, 1) == 0 {
                                 fun();
                             }
                             CRASH_ACTIVE = false;
@@ -1219,7 +1226,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                             let fun: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
                             unsafe {
                                 CRASH_ACTIVE = true;
-                                if libc::sigsetjmp(&mut CRASH_JMP, 1) == 0 {
+                                if sigsetjmp(&mut CRASH_JMP as *mut SigjmpBuf as *mut u8, 1) == 0 {
                                     fun();
                                 }
                                 CRASH_ACTIVE = false;
