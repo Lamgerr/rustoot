@@ -646,6 +646,52 @@ unsafe fn raw_syscall4(nr: i64, a1: usize, a2: usize, a3: usize, a4: usize) -> i
     libc::syscall(nr as libc::c_long, a1, a2, a3, a4) as isize
 }
 
+#[cfg(target_arch = "aarch64")]
+unsafe fn raw_syscall5(nr: i64, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "svc 0",
+        inlateout("x0") a1 => ret,
+        in("x1") a2,
+        in("x2") a3,
+        in("x3") a4,
+        in("x4") a5,
+        in("x8") nr,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn raw_syscall5(nr: i64, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        in("r8") a5,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+unsafe fn raw_syscall5(nr: i64, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
+    libc::syscall(nr as libc::c_long, a1, a2, a3, a4, a5) as isize
+}
+
+fn raw_ret(r: isize) -> c_int {
+    if r < 0 {
+        set_errno((-r) as c_int);
+        -1
+    } else {
+        r as c_int
+    }
+}
+
 /// Raw-syscall faccessat for internal shim use (PATH resolution).
 fn raw_access(path: &str, mode: c_int) -> bool {
     let cpath = match CString::new(path) {
@@ -742,19 +788,46 @@ pub unsafe extern "C" fn creat(path: *const c_char, mode: ModeT) -> c_int {
     open(path, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, mode)
 }
 
-type FopenReal = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_void;
+type FdopenReal = unsafe extern "C" fn(c_int, *const c_char) -> *mut c_void;
+
+fn mode_to_flags(mode: &str) -> c_int {
+    let mut flags: c_int = match mode.as_bytes().first() {
+        Some(b'w') => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+        Some(b'a') => libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+        _ => libc::O_RDONLY,
+    };
+    if mode.contains('+') && mode.as_bytes().first() == Some(&b'r') {
+        flags = libc::O_RDWR;
+    } else if mode.contains('+') {
+        flags = (flags & !(libc::O_WRONLY | libc::O_RDONLY)) | libc::O_RDWR;
+    }
+    if mode.contains('x') {
+        flags |= libc::O_EXCL;
+    }
+    if mode.contains('e') {
+        flags |= libc::O_CLOEXEC;
+    }
+    flags
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut c_void {
-    let Some(p) = cstr(path) else { return core::ptr::null_mut() };
+    let (Some(p), Some(m)) = (cstr(path), cstr(mode)) else { return core::ptr::null_mut() };
     let h0 = translated(&p, libc::AT_FDCWD);
     let h = resolve_cstring(&h0);
-    let real = real_fn!("fopen", FopenReal);
+    let flags = mode_to_flags(&m);
+    let fd = raw_syscall4(libc::SYS_openat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, flags as usize, 0o666);
+    if fd < 0 {
+        set_errno((-fd) as c_int);
+        return core::ptr::null_mut();
+    }
+    let real = real_fn!("fdopen", FdopenReal);
     if real.is_null() {
+        libc::close(fd as c_int);
         set_errno(libc::ENOSYS);
         return core::ptr::null_mut();
     }
-    (*real)(h.as_ptr(), mode)
+    (*real)(fd as c_int, mode)
 }
 
 #[no_mangle]
@@ -763,41 +836,32 @@ pub unsafe extern "C" fn fopen64(path: *const c_char, mode: *const c_char) -> *m
 }
 
 // ---------------------------------------------------------------------------
-// path metadata family
+// path metadata + mutation family (raw syscalls)
 // ---------------------------------------------------------------------------
-
-type StatReal = unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int;
-type AccessReal = unsafe extern "C" fn(*const c_char, c_int) -> c_int;
 
 #[no_mangle]
 pub unsafe extern "C" fn stat(path: *const c_char, buf: *mut c_void) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
     let h0 = translated(&p, libc::AT_FDCWD);
     let h = resolve_cstring(&h0);
-    let real = real_fn!("stat", StatReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-    (*real)(h.as_ptr(), buf)
+    raw_ret(raw_syscall4(libc::SYS_newfstatat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, buf as usize, 0))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lstat(path: *const c_char, buf: *mut c_void) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
     let h = translated(&p, libc::AT_FDCWD);
-    let real = real_fn!("lstat", StatReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-    (*real)(h.as_ptr(), buf)
+    raw_ret(raw_syscall4(libc::SYS_newfstatat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, buf as usize, libc::AT_SYMLINK_NOFOLLOW as usize))
 }
 
-// stat64 aliases (glibc large-file variants on 32-bit guests; harmless
-// on aarch64 where stat64 == stat).
 #[no_mangle]
 pub unsafe extern "C" fn stat64(path: *const c_char, buf: *mut c_void) -> c_int {
     stat(path, buf)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lstat64(path: *mut c_void, buf: *mut c_void) -> c_int {
-    lstat(path as *const c_char, buf)
+pub unsafe extern "C" fn lstat64(path: *const c_char, buf: *mut c_void) -> c_int {
+    lstat(path, buf)
 }
 
 #[no_mangle]
@@ -805,42 +869,24 @@ pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
     let h0 = translated(&p, libc::AT_FDCWD);
     let h = resolve_cstring(&h0);
-    let real = real_fn!("access", AccessReal);
-    if real.is_null() {
-        set_errno(libc::ENOSYS);
-        return -1;
-    }
-    (*real)(h.as_ptr(), mode)
+    let s = h.to_string_lossy().into_owned();
+    if raw_access(&s, mode) { 0 } else { set_errno(libc::EACCES); -1 }
 }
-
-type FaccReal = unsafe extern "C" fn(c_int, *const c_char, c_int, c_int) -> c_int;
 
 #[no_mangle]
 pub unsafe extern "C" fn faccessat(dirfd: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
     let h0 = translated(&p, dirfd);
     let h = if flags & libc::AT_SYMLINK_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
-    let real = real_fn!("faccessat", FaccReal);
-    if real.is_null() {
-        set_errno(libc::ENOSYS);
-        return -1;
-    }
-    (*real)(dirfd, h.as_ptr(), mode, flags)
+    raw_ret(raw_syscall4(libc::SYS_faccessat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, mode as usize, flags as usize))
 }
-
-type FstatAtReal = unsafe extern "C" fn(c_int, *const c_char, *mut c_void, c_int) -> c_int;
 
 #[no_mangle]
 pub unsafe extern "C" fn fstatat(dirfd: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
     let h0 = translated(&p, dirfd);
     let h = if flags & libc::AT_SYMLINK_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
-    let real = real_fn!("fstatat", FstatAtReal);
-    if real.is_null() {
-        set_errno(libc::ENOSYS);
-        return -1;
-    }
-    (*real)(dirfd, h.as_ptr(), buf, flags)
+    raw_ret(raw_syscall4(libc::SYS_newfstatat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, buf as usize, flags as usize))
 }
 
 #[no_mangle]
@@ -848,156 +894,101 @@ pub unsafe extern "C" fn fstatat64(dirfd: c_int, path: *const c_char, buf: *mut 
     fstatat(dirfd, path, buf, flags)
 }
 
-type StatxReal = unsafe extern "C" fn(c_int, *const c_char, c_int, c_ulong, *mut c_void) -> c_int;
-
 #[no_mangle]
 pub unsafe extern "C" fn statx(dirfd: c_int, path: *const c_char, flags: c_int, mask: c_ulong, buf: *mut c_void) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
     let h0 = translated(&p, dirfd);
     let h = if flags & libc::AT_SYMLINK_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
-    let real = real_fn!("statx", StatxReal);
-    if real.is_null() {
-        set_errno(libc::ENOSYS);
-        return -1;
-    }
-    (*real)(dirfd, h.as_ptr(), flags, mask, buf)
+    raw_ret(raw_syscall5(libc::SYS_statx as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, flags as usize, mask as usize, buf as usize))
 }
-
-// ---------------------------------------------------------------------------
-// mutating operations
-// ---------------------------------------------------------------------------
-
-type MkdirReal = unsafe extern "C" fn(*const c_char, ModeT) -> c_int;
 
 #[no_mangle]
 pub unsafe extern "C" fn mkdir(path: *const c_char, mode: ModeT) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
     let h = translated(&p, libc::AT_FDCWD);
-    let real = real_fn!("mkdir", MkdirReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-    (*real)(h.as_ptr(), mode)
+    raw_ret(raw_syscall4(libc::SYS_mkdirat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, mode as usize, 0))
 }
-
-type MkdirAtReal = unsafe extern "C" fn(c_int, *const c_char, ModeT) -> c_int;
 
 #[no_mangle]
 pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: ModeT) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
     let h = translated(&p, dirfd);
-    let real = real_fn!("mkdirat", MkdirAtReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-    (*real)(dirfd, h.as_ptr(), mode)
+    raw_ret(raw_syscall4(libc::SYS_mkdirat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, mode as usize, 0))
 }
 
-macro_rules! path1_void {
-    ($realname:literal, $export:ident) => {
-        #[no_mangle]
-        pub unsafe extern "C" fn $export(path: *const c_char) -> c_int {
-            let Some(p) = cstr(path) else { return -1 };
-            let h = translated(&p, libc::AT_FDCWD);
-            type R = unsafe extern "C" fn(*const c_char) -> c_int;
-            let real = real_fn!($realname, R);
-            if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-            (*real)(h.as_ptr())
-        }
-    };
+#[no_mangle]
+pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, libc::AT_FDCWD);
+    raw_ret(raw_syscall4(libc::SYS_unlinkat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, libc::AT_REMOVEDIR as usize, 0))
 }
 
-path1_void!("rmdir", rmdir);
-path1_void!("unlink", unlink);
-
-type UnlinkAtReal = unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int;
+#[no_mangle]
+pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+    let Some(p) = cstr(path) else { return -1 };
+    let h = translated(&p, libc::AT_FDCWD);
+    raw_ret(raw_syscall4(libc::SYS_unlinkat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, 0, 0))
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
     let h = translated(&p, dirfd);
-    let real = real_fn!("unlinkat", UnlinkAtReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-    (*real)(dirfd, h.as_ptr(), flags)
+    raw_ret(raw_syscall4(libc::SYS_unlinkat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, flags as usize, 0))
 }
-
-type RenameReal = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
 
 #[no_mangle]
 pub unsafe extern "C" fn rename(oldpath: *const c_char, newpath: *const c_char) -> c_int {
     let (Some(a), Some(b)) = (cstr(oldpath), cstr(newpath)) else { return -1 };
     let ha = translated(&a, libc::AT_FDCWD);
     let hb = translated(&b, libc::AT_FDCWD);
-    let real = real_fn!("rename", RenameReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-    (*real)(ha.as_ptr(), hb.as_ptr())
+    raw_ret(raw_syscall5(libc::SYS_renameat2 as i64, libc::AT_FDCWD as usize, ha.as_ptr() as usize, libc::AT_FDCWD as usize, hb.as_ptr() as usize, 0))
 }
-
-type RenameAtReal = unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char) -> c_int;
 
 #[no_mangle]
 pub unsafe extern "C" fn renameat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char) -> c_int {
     let (Some(a), Some(b)) = (cstr(oldpath), cstr(newpath)) else { return -1 };
     let ha = translated(&a, olddirfd);
     let hb = translated(&b, newdirfd);
-    let real = real_fn!("renameat", RenameAtReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-    (*real)(olddirfd, ha.as_ptr(), newdirfd, hb.as_ptr())
+    raw_ret(raw_syscall5(libc::SYS_renameat as i64, libc::AT_FDCWD as usize, ha.as_ptr() as usize, libc::AT_FDCWD as usize, hb.as_ptr() as usize, 0))
 }
-
-type RenameAt2Real = unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char, c_ulong) -> c_int;
 
 #[no_mangle]
 pub unsafe extern "C" fn renameat2(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char, flags: c_ulong) -> c_int {
     let (Some(a), Some(b)) = (cstr(oldpath), cstr(newpath)) else { return -1 };
     let ha = translated(&a, olddirfd);
     let hb = translated(&b, newdirfd);
-    let real = real_fn!("renameat2", RenameAt2Real);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-    (*real)(olddirfd, ha.as_ptr(), newdirfd, hb.as_ptr(), flags)
+    raw_ret(raw_syscall5(libc::SYS_renameat2 as i64, libc::AT_FDCWD as usize, ha.as_ptr() as usize, libc::AT_FDCWD as usize, hb.as_ptr() as usize, flags as usize))
 }
-
-type SymlinkReal = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
 
 #[no_mangle]
 pub unsafe extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
-    // Link target is stored verbatim (guest semantics); linkpath translates.
     let Some(lp) = cstr(linkpath) else { return -1 };
     let h = translated(&lp, libc::AT_FDCWD);
-    let real = real_fn!("symlink", SymlinkReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-    (*real)(target, h.as_ptr())
+    raw_ret(raw_syscall4(libc::SYS_symlinkat as i64, target as usize, libc::AT_FDCWD as usize, h.as_ptr() as usize, 0))
 }
-
-type SymlinkAtReal = unsafe extern "C" fn(*const c_char, c_int, *const c_char) -> c_int;
 
 #[no_mangle]
 pub unsafe extern "C" fn symlinkat(target: *const c_char, newdirfd: c_int, linkpath: *const c_char) -> c_int {
     let Some(lp) = cstr(linkpath) else { return -1 };
     let h = translated(&lp, newdirfd);
-    let real = real_fn!("symlinkat", SymlinkAtReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-    (*real)(target, newdirfd, h.as_ptr())
+    raw_ret(raw_syscall4(libc::SYS_symlinkat as i64, target as usize, libc::AT_FDCWD as usize, h.as_ptr() as usize, 0))
 }
-
-type LinkReal = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
 
 #[no_mangle]
 pub unsafe extern "C" fn link(oldpath: *const c_char, newpath: *const c_char) -> c_int {
     let (Some(a), Some(b)) = (cstr(oldpath), cstr(newpath)) else { return -1 };
     let ha = translated(&a, libc::AT_FDCWD);
     let hb = translated(&b, libc::AT_FDCWD);
-    let real = real_fn!("link", LinkReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-    (*real)(ha.as_ptr(), hb.as_ptr())
+    raw_ret(raw_syscall5(libc::SYS_linkat as i64, libc::AT_FDCWD as usize, ha.as_ptr() as usize, libc::AT_FDCWD as usize, hb.as_ptr() as usize, 0))
 }
-
-type LinkAtReal = unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char, c_int) -> c_int;
 
 #[no_mangle]
 pub unsafe extern "C" fn linkat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char, flags: c_int) -> c_int {
     let (Some(a), Some(b)) = (cstr(oldpath), cstr(newpath)) else { return -1 };
     let ha = translated(&a, olddirfd);
     let hb = translated(&b, newdirfd);
-    let real = real_fn!("linkat", LinkAtReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-    (*real)(olddirfd, ha.as_ptr(), newdirfd, hb.as_ptr(), flags)
+    raw_ret(raw_syscall5(libc::SYS_linkat as i64, libc::AT_FDCWD as usize, ha.as_ptr() as usize, libc::AT_FDCWD as usize, hb.as_ptr() as usize, flags as usize))
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,46 +1008,51 @@ fn guestify_link_result(host_result: &str, buf: *mut c_char, bufsiz: usize) -> i
 #[no_mangle]
 pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, bufsiz: usize) -> isize {
     let Some(p) = cstr(path) else { return -1 };
-    // /proc/self/exe and friends: resolve through the real thing, then
-    // guestify the RESULT (the link itself lives on the host).
     let h = translated(&p, libc::AT_FDCWD);
-    type R = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> isize;
-    let real = real_fn!("readlink", R);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
     let mut tmp = vec![0u8; 4096];
-    let n = (*real)(h.as_ptr(), tmp.as_mut_ptr() as *mut c_char, tmp.len());
-    if n < 0 { return -1; }
+    let n = raw_syscall4(libc::SYS_readlinkat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, tmp.as_mut_ptr() as usize, tmp.len());
+    if n < 0 {
+        set_errno((-n) as c_int);
+        return -1;
+    }
     let target = String::from_utf8_lossy(&tmp[..n as usize]).into_owned();
     guestify_link_result(&target, buf, bufsiz)
 }
-
-type ReadlinkAtReal = unsafe extern "C" fn(c_int, *const c_char, *mut c_char, usize) -> isize;
 
 #[no_mangle]
 pub unsafe extern "C" fn readlinkat(dirfd: c_int, path: *const c_char, buf: *mut c_char, bufsiz: usize) -> isize {
     let Some(p) = cstr(path) else { return -1 };
     let h = translated(&p, dirfd);
-    let real = real_fn!("readlinkat", ReadlinkAtReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
     let mut tmp = vec![0u8; 4096];
-    let n = (*real)(dirfd, h.as_ptr(), tmp.as_mut_ptr() as *mut c_char, tmp.len());
-    if n < 0 { return -1; }
+    let n = raw_syscall4(libc::SYS_readlinkat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, tmp.as_mut_ptr() as usize, tmp.len());
+    if n < 0 {
+        set_errno((-n) as c_int);
+        return -1;
+    }
     let target = String::from_utf8_lossy(&tmp[..n as usize]).into_owned();
     guestify_link_result(&target, buf, bufsiz)
 }
 
-type OpendirReal = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type FdopendirReal = unsafe extern "C" fn(c_int) -> *mut c_void;
 
 #[no_mangle]
 pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut c_void {
     let Some(p) = cstr(path) else { return core::ptr::null_mut() };
-    let h = translated(&p, libc::AT_FDCWD);
-    let real = real_fn!("opendir", OpendirReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return core::ptr::null_mut(); }
-    (*real)(h.as_ptr())
+    let h0 = translated(&p, libc::AT_FDCWD);
+    let h = resolve_cstring(&h0);
+    let fd = raw_syscall4(libc::SYS_openat as i64, libc::AT_FDCWD as usize, h.as_ptr() as usize, (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as usize, 0);
+    if fd < 0 {
+        set_errno((-fd) as c_int);
+        return core::ptr::null_mut();
+    }
+    let real = real_fn!("fdopendir", FdopendirReal);
+    if real.is_null() {
+        libc::close(fd as c_int);
+        set_errno(libc::ENOSYS);
+        return core::ptr::null_mut();
+    }
+    (*real)(fd as c_int)
 }
-
-type ChdirReal = unsafe extern "C" fn(*const c_char) -> c_int;
 
 #[no_mangle]
 pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
@@ -1064,37 +1060,20 @@ pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
     let g = guest_abs(&p, libc::AT_FDCWD);
     let h = to_host(&g);
     let hc = CString::new(h).unwrap_or_else(|_| CString::new(p.clone()).unwrap());
-    let real = real_fn!("chdir", ChdirReal);
-    if real.is_null() { set_errno(libc::ENOSYS); return -1; }
-    let r = (*real)(hc.as_ptr());
+    let r = raw_ret(raw_syscall4(libc::SYS_chdir as i64, hc.as_ptr() as usize, 0, 0, 0));
     if r == 0 {
         set_logical_cwd(&g);
     }
     r
 }
 
-type GetcwdReal = unsafe extern "C" fn(*mut c_char, usize) -> *mut c_char;
-
 #[no_mangle]
 pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
-    // The logical cwd is authoritative inside the guest.
     let g = logical_cwd();
     let bytes = g.as_bytes();
     if buf.is_null() {
-        // glibc allocates when buf is NULL (size ignored).
-        type R = unsafe extern "C" fn(*mut c_char, usize) -> *mut c_char;
-        let real = real_fn!("getcwd", R);
-        if !real.is_null() {
-            let mut tmp = vec![0u8; 4096];
-            let r = (*real)(tmp.as_mut_ptr() as *mut c_char, tmp.len());
-            if !r.is_null() {
-                let host = String::from_utf8_lossy(&tmp[..CStr::from_ptr(r).to_bytes().len()]).into_owned();
-                let guest = guestify(&host);
-                let alloc = CString::new(guest).unwrap();
-                return alloc.into_raw() as *mut c_char;
-            }
-        }
-        return core::ptr::null_mut();
+        let alloc = CString::new(g).unwrap();
+        return alloc.into_raw() as *mut c_char;
     }
     if size <= bytes.len() {
         set_errno(libc::ERANGE);
@@ -1189,11 +1168,6 @@ unsafe fn execve_translated(
         }
     }
 
-    let real = real_fn!("execve", ExecveReal);
-    if real.is_null() {
-        set_errno(libc::ENOSYS);
-        return -1;
-    }
 
     // Script? The kernel would look up the interpreter on the HOST
     // (missing) — so translate here: exec host(interp) [interp, host_script, ...].
@@ -1235,7 +1209,7 @@ unsafe fn execve_translated(
         }
         let argv_ptrs: Vec<*const c_char> = new_argv.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
         let env_ptrs: Vec<*const c_char> = env_owned.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
-        return (*real)(CString::new(resolve_final_host(&interp_bin.2)).unwrap().as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+        return raw_syscall4(libc::SYS_execve as i64, CString::new(resolve_final_host(&interp_bin.2)).unwrap().as_ptr() as usize, argv_ptrs.as_ptr() as usize, env_ptrs.as_ptr() as usize) as c_int;
     }
 
     // Regular binary: exec the host path. argv/envp owned copies keep
@@ -1244,7 +1218,7 @@ unsafe fn execve_translated(
     let _ = root;
     let argv_ptrs: Vec<*const c_char> = argv_owned.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
     let env_ptrs: Vec<*const c_char> = env_owned.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
-    (*real)(prog_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr())
+    raw_syscall4(libc::SYS_execve as i64, prog_c.as_ptr() as usize, argv_ptrs.as_ptr() as usize, env_ptrs.as_ptr() as usize) as c_int
 }
 
 /// For script interpreters: (guest argv0 name, optional arg, host path).
