@@ -539,10 +539,10 @@ fn align_up(x: usize, a: usize) -> usize {
 unsafe fn jump_to(entry: usize, sp: usize, argc: i32, argv: usize, envp: usize) -> ! {
     #[cfg(target_arch = "aarch64")]
     core::arch::asm!(
-        "mov sp, {sp}",
+        "mov sp, {sp_reg}",
         "mov x30, #0",
         "br {entry}",
-        in("sp") sp,
+        in("x3") sp,
         in("entry") entry,
         in("x0") argc,
         in("x1") argv,
@@ -551,10 +551,10 @@ unsafe fn jump_to(entry: usize, sp: usize, argc: i32, argv: usize, envp: usize) 
     );
     #[cfg(target_arch = "x86_64")]
     core::arch::asm!(
-        "mov rsp, {sp}",
+        "mov rsp, {sp_reg}",
         "xor rbp, rbp",
         "jmp {entry}",
-        in("rsp") sp,
+        in("rax") sp,
         in("entry") entry,
         in("rdi") argc,
         in("rsi") argv,
