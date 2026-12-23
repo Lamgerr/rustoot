@@ -783,7 +783,9 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     // inherited tpidr_el0, then skip set_tp entirely.
     let tls_fixed_addr = if cfg!(target_arch = "aarch64") {
         let inherited_tp = get_tp() & !4095usize;
-        Some(inherited_tp.wrapping_sub(tls_region_len))
+        // Need tp == inherited_tp. tp = tls_region + align_up(total_tls,16),
+        // so tls_region = inherited_tp - align_up(total_tls,16).
+        Some(inherited_tp.wrapping_sub(align_up(total_tls, 16)))
     } else {
         None
     };
