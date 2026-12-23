@@ -891,6 +891,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                     if sym.st_shndx != 0 {
                         Some(Resolved {
                             addr: bias.wrapping_add(sym.st_value as usize),
+                            st_value: sym.st_value as usize,
                             size: sym.st_size as u64,
                             obj_idx: oi,
                         })
