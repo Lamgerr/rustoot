@@ -127,15 +127,11 @@ pub fn guest_env(meta: &DistroMeta, hostname: &str, extra: &[(String, String)], 
         ("HOSTNAME".into(), hostname.to_string()),
         ("RUSTOOT".into(), "1".into()),
         ("RUSTOOT_DISTRO".into(), meta.name.clone()),
+        ("LANG".into(), "C.UTF-8".into()),
     ];
     if let Ok(term) = std::env::var("TERM") {
         if !term.is_empty() {
             env.push(("TERM".into(), term));
-        }
-    }
-    if let Ok(lang) = std::env::var("LANG") {
-        if !lang.is_empty() {
-            env.push(("LANG".into(), lang));
         }
     }
     // User --env pairs win over defaults.

@@ -1,6 +1,6 @@
 [package]
 name = "rustoot-shim"
-version = "0.5.4"
+version = "0.5.5"
 edition = "2021"
 description = "librustoot_shim.so: LD_PRELOAD path-translation shim for the rustoot userspace loader engine"
 license = "MIT"
