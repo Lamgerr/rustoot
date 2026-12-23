@@ -33,8 +33,6 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
-use core::ptr;
-
 type ModeT = u32;
 
 // --- no_std runtime glue --------------------------------------------------
@@ -230,17 +228,52 @@ impl OnceString {
 unsafe impl Sync for OnceString {}
 
 
+/// 0 = unknown, 1 = disabled, 2 = enabled.
+static SHIM_DEBUG: AtomicU8 = AtomicU8::new(0);
+
 fn shim_debug() -> bool {
-    static V: OnceString = OnceString::new();
-    V.get_or_init(|| env_get("RUSTOOT_SHIM_DEBUG").unwrap_or_default()) == "1"
+    match SHIM_DEBUG.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            // Allocation-free: a static NUL-terminated name avoids CString
+            // (malloc during .init_array or a signal handler can re-enter
+            // the guest allocator before it is ready).
+            let on = unsafe {
+                let v = libc::getenv(b"RUSTOOT_SHIM_DEBUG\0".as_ptr() as *const c_char);
+                !v.is_null() && *v == b'1' as c_char && *v.add(1) == 0
+            };
+            SHIM_DEBUG.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
-fn dbg(msg: &str) {
-    if shim_debug() {
-        let full = format!("[shim] {msg}\n");
-        unsafe {
-            libc::write(2, full.as_ptr() as *const c_void, full.len());
+struct DbgBuf {
+    buf: [u8; 512],
+    n: usize,
+}
+
+impl core::fmt::Write for DbgBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for b in s.bytes() {
+            if self.n < self.buf.len() {
+                self.buf[self.n] = b;
+                self.n += 1;
+            }
         }
+        Ok(())
+    }
+}
+
+fn dbg(args: core::fmt::Arguments<'_>) {
+    if !shim_debug() {
+        return;
+    }
+    let mut b = DbgBuf { buf: [0; 512], n: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut b, format_args!("[shim] {args}\n"));
+    unsafe {
+        raw_syscall4(libc::SYS_write as i64, 2, b.buf.as_ptr() as usize, b.n, 0);
     }
 }
 
@@ -385,9 +418,9 @@ fn to_host(guest_abs_path: &str) -> String {
 fn resolve_final_host(host: &str) -> String {
     let root = rootfs();
     let mut cur = host.to_string();
-    dbg(&format!("resolve_final start cur={cur}"));
+    dbg(format_args!("resolve_final start cur={cur}"));
     for _ in 0..40 {
-        dbg(&format!("resolve_final iter cur={cur}"));
+        dbg(format_args!("resolve_final iter cur={cur}"));
         let target = match real_readlink_str(&cur) {
             Some(t) => t,
             None => break,
@@ -512,6 +545,36 @@ fn spin_unlock() {
 // probe-style calls glibc falls back from).
 // ---------------------------------------------------------------------------
 
+#[cfg(target_arch = "aarch64")]
+unsafe fn uc_set_syscall_nr(ctx: &mut libc::ucontext_t, nr: i64) {
+    ctx.uc_mcontext.regs[8] = nr as u64;
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn uc_set_return(ctx: &mut libc::ucontext_t, val: i64) {
+    ctx.uc_mcontext.regs[0] = val as u64;
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn uc_skip_trapping_insn(ctx: &mut libc::ucontext_t) {
+    ctx.uc_mcontext.pc += 4;
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn uc_set_syscall_nr(ctx: &mut libc::ucontext_t, nr: i64) {
+    ctx.uc_mcontext.gregs[libc::REG_RAX as usize] = nr;
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn uc_set_return(ctx: &mut libc::ucontext_t, val: i64) {
+    ctx.uc_mcontext.gregs[libc::REG_RAX as usize] = val;
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn uc_skip_trapping_insn(ctx: &mut libc::ucontext_t) {
+    ctx.uc_mcontext.gregs[libc::REG_RIP as usize] += 2;
+}
+
 extern "C" fn sigsys_handler(
     _sig: c_int,
     info: *mut libc::siginfo_t,
@@ -527,7 +590,7 @@ extern "C" fn sigsys_handler(
         let base = info as *const u8;
         let si_code = unsafe { *(base.add(8) as *const c_int) };
         let si_syscall = unsafe { *(base.add(24) as *const c_int) } as i64;
-        dbg(&format!("sigsys_handler code={si_code} nr={si_syscall}"));
+        dbg(format_args!("sigsys_handler code={si_code} nr={si_syscall}"));
         let _ = &*info;
         if si_code != 1 {
             libc::signal(libc::SIGSYS, libc::SIG_DFL);
@@ -556,7 +619,7 @@ extern "C" fn sigsys_handler(
         const NR_GETPID: i64 = 172;
         if nr == NR_ROBUST {
             // Swap to getpid; let the svc execute harmlessly.
-            ctx.uc_mcontext.regs[8] = NR_GETPID as u64;
+            uc_set_syscall_nr(ctx, NR_GETPID);
             return;
         }
         let fake: i64 = match nr {
@@ -569,14 +632,17 @@ extern "C" fn sigsys_handler(
                 return;
             }
         };
-        ctx.uc_mcontext.regs[0] = fake as u64;
+        uc_set_return(ctx, fake);
         // Skip the trapping instruction (svc on aarch64, syscall on x86_64).
-        ctx.uc_mcontext.pc += if cfg!(target_arch = "x86_64") { 2 } else { 4 };
+        uc_skip_trapping_insn(ctx);
     }
 }
 
 extern "C" fn shim_init() {
-    dbg("shim_init: installing SIGSYS handler");
+    // Runs from .init_array while the custom loader is still bringing up
+    // the guest runtime. Stay on raw syscalls here: any libc call (or
+    // allocation, which goes through libc malloc) may touch TLS or state
+    // the guest libc has not initialised yet, and faults.
     // Raw rt_sigaction with the KERNEL struct layout: passing a
     // Bionic-layout libc::sigaction to glibc's sigaction() wrapper
     // corrupts the install (field order differs per libc).
@@ -653,14 +719,14 @@ fn guest_libc_handle() -> usize {
     let cname = CString::new("dlopen").unwrap();
     let raw = unsafe { libc::dlsym(libc::RTLD_NEXT, cname.as_ptr()) } as usize;
     if raw == 0 || raw == own_symbol_addr("dlopen") {
-        dbg("guest_libc_handle: RTLD_NEXT dlopen unusable");
+        dbg(format_args!("guest_libc_handle: RTLD_NEXT dlopen unusable"));
         return 0;
     }
     let real_dlopen: DlopenF = unsafe { core::mem::transmute(raw) };
     let path = env_get("RUSTOOT_GUEST_LIBC_PATH").unwrap_or_else(|| "libc.so.6".to_string());
     let cpath = CString::new(path.clone()).unwrap();
     let handle = unsafe { real_dlopen(cpath.as_ptr(), libc::RTLD_NOW) } as usize;
-    dbg(&format!("guest_libc_handle {path} -> {handle:#x}"));
+    dbg(format_args!("guest_libc_handle {path} -> {handle:#x}"));
     if handle != 0 {
         LIBC_HANDLE.store(handle, Ordering::Relaxed);
     }
@@ -668,7 +734,7 @@ fn guest_libc_handle() -> usize {
 }
 
 fn real_symbol(name: &str) -> usize {
-    dbg(&format!("real_symbol enter {name}"));
+    dbg(format_args!("real_symbol enter {name}"));
     let hash = sym_hash(name);
     unsafe {
         spin_lock();
@@ -688,7 +754,7 @@ fn real_symbol(name: &str) -> usize {
         // functions die on first TLS/malloc use (observed SIGBUS in
         // fdopendir). Self-address guard rejects RTLD_NEXT=cursor.
         let q = libc::dlsym(libc::RTLD_NEXT, cname.as_ptr()) as usize;
-        dbg(&format!("real_symbol RTLD_NEXT {name} -> {q:#x} (own={own:#x})"));
+        dbg(format_args!("real_symbol RTLD_NEXT {name} -> {q:#x} (own={own:#x})"));
         if q != 0 && q != own {
             p = q;
         }
@@ -696,7 +762,7 @@ fn real_symbol(name: &str) -> usize {
             let handle = guest_libc_handle();
             if handle != 0 {
                 p = libc::dlsym(handle as *mut c_void, cname.as_ptr()) as usize;
-                dbg(&format!("real_symbol handle-dlsym {name} -> {p:#x}"));
+                dbg(format_args!("real_symbol handle-dlsym {name} -> {p:#x}"));
                 if p == own {
                     p = 0;
                 }
@@ -727,11 +793,11 @@ macro_rules! real_fn {
 fn real_readlink_str(link: &str) -> Option<String> {
     // Raw syscall: bypasses both PLT interposition (our own readlink
     // export) and any RTLD_NEXT resolution surprises in the guest ld.so.
-    dbg(&format!("real_readlink_str call {link}"));
+    dbg(format_args!("real_readlink_str call {link}"));
     let cpath = CString::new(link).ok()?;
-    dbg("real_readlink_str cpath ok");
+    dbg(format_args!("real_readlink_str cpath ok"));
     let mut buf = vec![0u8; 4096];
-    dbg(&format!("real_readlink_str buf ok {:p}", buf.as_ptr()));
+    dbg(format_args!("real_readlink_str buf ok {:p}", buf.as_ptr()));
     let n = unsafe {
         raw_syscall4(
             libc::SYS_readlinkat as i64,
@@ -741,7 +807,7 @@ fn real_readlink_str(link: &str) -> Option<String> {
             buf.len(),
         )
     };
-    dbg(&format!("real_readlink_str -> {n}"));
+    dbg(format_args!("real_readlink_str -> {n}"));
     if n < 0 {
         return None;
     }
@@ -883,11 +949,11 @@ type OpenAtReal = unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_in
 #[no_mangle]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: ModeT) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
-    dbg(&format!("open entry path={p} flags={flags:#x}"));
+    dbg(format_args!("open entry path={p} flags={flags:#x}"));
     let h0 = translated(&p, libc::AT_FDCWD);
-    dbg(&format!("open translated -> {}", h0.to_string_lossy()));
+    dbg(format_args!("open translated -> {}", h0.to_string_lossy()));
     let h = if flags & libc::O_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
-    dbg(&format!("open resolved -> {}", h.to_string_lossy()));
+    dbg(format_args!("open resolved -> {}", h.to_string_lossy()));
     // Raw syscall: calling the guest libc's open through a dlsym'd
     // pointer proved fatal under musl preloads (SIGBUS in the callee);
     // the kernel syscall is the ground truth both libcs wrap anyway.
@@ -901,10 +967,10 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: ModeT) ->
     if r < 0 {
         // raw_syscall4 returns -errno on aarch64/x86_64 Linux.
         set_errno(-r);
-        dbg(&format!("open raw -> {r}"));
+        dbg(format_args!("open raw -> {r}"));
         return -1;
     }
-    dbg(&format!("open raw -> {r}"));
+    dbg(format_args!("open raw -> {r}"));
     r
 }
 
@@ -916,7 +982,7 @@ pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mode: ModeT) 
 #[no_mangle]
 pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: ModeT) -> c_int {
     let Some(p) = cstr(path) else { return -1 };
-    dbg(&format!("openat entry dirfd={dirfd} path={p} flags={flags:#x}"));
+    dbg(format_args!("openat entry dirfd={dirfd} path={p} flags={flags:#x}"));
     let h0 = translated(&p, dirfd);
     let h = if flags & libc::O_NOFOLLOW != 0 { h0 } else { resolve_cstring(&h0) };
     let _ = dirfd;
@@ -1211,7 +1277,7 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut c_void {
         fn fdopendir(fd: c_int) -> *mut c_void;
     }
     let dirp = unsafe { fdopendir(fd as c_int) };
-    dbg(&format!("opendir fdopendir -> {dirp:p}"));
+    dbg(format_args!("opendir fdopendir -> {dirp:p}"));
     dirp
 }
 
@@ -1424,7 +1490,7 @@ unsafe fn exec_program(
             let prog = CString::new(interp_host).unwrap_or_default();
             let a = make_ptrs(&argv2);
             let e = make_ptrs(&env2);
-            dbg(&format!("exec_program via interp {guest_abs_path}"));
+            dbg(format_args!("exec_program via interp {guest_abs_path}"));
             raw_syscall4(libc::SYS_execve as i64, prog.as_ptr() as usize, a.as_ptr() as usize, e.as_ptr() as usize, 0) as c_int
         }
     }
@@ -1438,7 +1504,7 @@ unsafe fn execve_translated(
     let root = rootfs().to_string();
     let guest_abs_path = guest_abs(guest_path, libc::AT_FDCWD);
     let host_path = resolve_final_host(&to_host(&guest_abs_path));
-    dbg(&format!("execve_translated guest={guest_path} abs={guest_abs_path} host={host_path}"));
+    dbg(format_args!("execve_translated guest={guest_path} abs={guest_abs_path} host={host_path}"));
 
     // Build owned copies of argv/envp (caller pointers may be anywhere).
     let mut argv_owned: Vec<CString> = Vec::new();
