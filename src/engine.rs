@@ -580,6 +580,21 @@ fn sup_wait_traced(main_guest: i32, debug: bool, mut trace: Option<crate::engine
                             &mut iov2 as *mut libc::iovec as *mut c_void,
                         )
                     } == 0;
+                } else {
+                    regs.v[ret_i] = (-38i64) as u64;
+                    regs.v[pc_i] += if cfg!(target_arch = "x86_64") { 2 } else { 4 };
+                    let mut iov2 = libc::iovec {
+                        iov_base: &mut regs as *mut Regs as *mut c_void,
+                        iov_len: core::mem::size_of::<Regs>(),
+                    };
+                    handled = unsafe {
+                        libc::ptrace(
+                            libc::PTRACE_SETREGSET,
+                            pid,
+                            1usize as *mut c_void,
+                            &mut iov2 as *mut libc::iovec as *mut c_void,
+                        )
+                    } == 0;
                 }
             }
             stop_pending = None;
