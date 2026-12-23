@@ -1248,7 +1248,6 @@ fn build_stack(req: &NativeRequest, objects: &[Obj]) -> Result<usize> {
         libc::mprotect(base as *mut libc::c_void, PAGE, libc::PROT_NONE);
         let mut sp = base + STACK_SIZE + PAGE;
         if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] stack initial sp={sp:#x}"); }
-        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] stack initial sp={sp:#x}"); }
         // Reserve AT_RANDOM bytes.
         let mut rnd = [0u8; 16];
         let rfd = libc::open(b"/dev/urandom\0".as_ptr() as *const std::ffi::c_char, libc::O_RDONLY);
@@ -1268,7 +1267,9 @@ fn build_stack(req: &NativeRequest, objects: &[Obj]) -> Result<usize> {
             b.push(0);
             put_bytes(sp, &b, tag)
         };
+        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] stack before align sp={sp:#x}"); }
         sp &= !15usize;
+        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] stack after align sp={sp:#x}"); }
         let random_ptr = put_bytes(&mut sp, &rnd, "random");
         sp &= !15usize;
         let platform_ptr = put_str(&mut sp, "aarch64", "platform");
