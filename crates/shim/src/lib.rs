@@ -757,6 +757,7 @@ fn own_symbol_addr(name: &str) -> usize {
         "readlink" => readlink as *const () as usize,
         "dlopen" => dlopen as *const () as usize,
         "stat" => stat as *const () as usize,
+        "realpath" => realpath as *const () as usize,
         "execve" => execve as *const () as usize,
         _ => 0,
     }
@@ -1120,6 +1121,54 @@ pub unsafe extern "C" fn fopen64(path: *const c_char, mode: *const c_char) -> *m
 // ---------------------------------------------------------------------------
 // path metadata + mutation family (raw syscalls)
 // ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
+    let Some(p) = cstr(path) else {
+        set_errno(libc::EINVAL);
+        return core::ptr::null_mut();
+    };
+    let h0 = translated(&p, libc::AT_FDCWD);
+    let h1 = resolve_final_host(&h0.to_string_lossy());
+    let hc = match CString::new(h1.clone()) {
+        Ok(c) => c,
+        Err(_) => {
+            set_errno(libc::ENOENT);
+            return core::ptr::null_mut();
+        }
+    };
+    let mut st: libc::stat = core::mem::zeroed();
+    let r = raw_syscall4(
+        libc::SYS_newfstatat as i64,
+        libc::AT_FDCWD as usize,
+        hc.as_ptr() as usize,
+        &mut st as *mut libc::stat as usize,
+        0,
+    );
+    if r < 0 {
+        set_errno((-r) as c_int);
+        return core::ptr::null_mut();
+    }
+    let guest = guestify(&h1);
+    let bytes = guest.as_bytes();
+    if resolved.is_null() {
+        let mem = libc::malloc(bytes.len() + 1) as *mut u8;
+        if mem.is_null() {
+            set_errno(libc::ENOMEM);
+            return core::ptr::null_mut();
+        }
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), mem, bytes.len());
+        *mem.add(bytes.len()) = 0;
+        return mem as *mut c_char;
+    }
+    if bytes.len() + 1 > 4096 {
+        set_errno(libc::ENAMETOOLONG);
+        return core::ptr::null_mut();
+    }
+    core::ptr::copy_nonoverlapping(bytes.as_ptr(), resolved as *mut u8, bytes.len());
+    *resolved.add(bytes.len()) = 0;
+    resolved
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn stat(path: *const c_char, buf: *mut c_void) -> c_int {
