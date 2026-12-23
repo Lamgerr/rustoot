@@ -511,9 +511,21 @@ extern "C" fn sigsys_handler(
             return;
         }
         let nr = si_syscall;
+        #[cfg(target_arch = "aarch64")]
+        const NR_ROBUST: i64 = 99;
+        #[cfg(target_arch = "x86_64")]
+        const NR_ROBUST: i64 = 283;
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        const NR_ROBUST: i64 = 99;
+        #[cfg(target_arch = "aarch64")]
+        const NR_RSEQ: i64 = 293;
+        #[cfg(target_arch = "x86_64")]
+        const NR_RSEQ: i64 = 334;
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        const NR_RSEQ: i64 = 293;
         let fake: i64 = match nr {
-            283 => 0,        // set_robust_list: pretend registered
-            293 => -38,      // rseq: ENOSYS (glibc tolerates)
+            NR_ROBUST => 0,  // set_robust_list: pretend registered
+            NR_RSEQ => -38,  // rseq: ENOSYS (glibc tolerates)
             435 => -38,      // clone3: ENOSYS (fall back to clone)
             437 => -38,      // openat2: ENOSYS (fall back to openat)
             _ => {

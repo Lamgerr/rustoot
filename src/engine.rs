@@ -369,9 +369,23 @@ fn sup_wait(guest: i32, traced: bool, debug: bool) -> i32 {
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 let (nr_i, ret_i, pc_i) = (8usize, 0usize, 32usize);
                 let nr = regs.v[nr_i] as i64;
+                // Syscall numbers differ per arch (set_robust_list:
+                // aarch64 99, x86_64 283; rseq: 293 vs 334).
+                #[cfg(target_arch = "aarch64")]
+                const NR_ROBUST: i64 = 99;
+                #[cfg(target_arch = "x86_64")]
+                const NR_ROBUST: i64 = 283;
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                const NR_ROBUST: i64 = 99;
+                #[cfg(target_arch = "aarch64")]
+                const NR_RSEQ: i64 = 293;
+                #[cfg(target_arch = "x86_64")]
+                const NR_RSEQ: i64 = 334;
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                const NR_RSEQ: i64 = 293;
                 let fake: Option<u64> = match nr {
-                    283 => Some(0),
-                    293 | 435 | 437 => Some((-38i64) as u64),
+                    NR_ROBUST => Some(0),
+                    NR_RSEQ | 435 | 437 => Some((-38i64) as u64),
                     _ => None,
                 };
                 if debug {
