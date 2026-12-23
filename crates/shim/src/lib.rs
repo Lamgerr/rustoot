@@ -503,6 +503,7 @@ extern "C" fn sigsys_handler(
         let base = info as *const u8;
         let si_code = unsafe { *(base.add(8) as *const c_int) };
         let si_syscall = unsafe { *(base.add(24) as *const c_int) } as i64;
+        dbg(&format!("sigsys_handler code={si_code} nr={si_syscall}"));
         let _ = &*info;
         if si_code != 1 {
             libc::signal(libc::SIGSYS, libc::SIG_DFL);
@@ -529,6 +530,7 @@ extern "C" fn sigsys_handler(
 }
 
 extern "C" fn shim_init() {
+    dbg("shim_init: installing SIGSYS handler");
     unsafe {
         let mut sa: libc::sigaction = core::mem::zeroed();
         sa.sa_sigaction = sigsys_handler as usize;
