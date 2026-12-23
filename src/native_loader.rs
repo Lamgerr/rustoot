@@ -49,7 +49,7 @@ mod rt {
     pub const IRELATIVE: u32 = 1032;
     pub const TLS_DTPMOD64: u32 = 1038;
     pub const TLS_DTPOFF64: u32 = 1039;
-    pub const TLS_TPREL64: u32 = 1040;
+    pub const TLS_TPREL64: u32 = 1030;
     pub const TLS_DESC: u32 = 1037;
     pub const NR_GETPID: i64 = 172;
 }
@@ -77,7 +77,7 @@ mod rt {
     pub const IRELATIVE: u32 = 1032;
     pub const TLS_DTPMOD64: u32 = 1038;
     pub const TLS_DTPOFF64: u32 = 1039;
-    pub const TLS_TPREL64: u32 = 1040;
+    pub const TLS_TPREL64: u32 = 1030;
     pub const TLS_DESC: u32 = 1037;
     pub const NR_GETPID: i64 = 172;
 }
@@ -522,7 +522,8 @@ fn provider_symbols() -> HashMap<String, usize> {
 
 #[derive(Clone)]
 struct Resolved {
-    addr: usize,
+    addr: usize,   // bias + st_value (non-TLS only)
+    st_value: usize, // raw st_value from symbol table
     size: u64,
     obj_idx: usize,
 }
@@ -838,7 +839,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         let elf = o.parse().ok()?;
         let sym = elf.dynsyms.iter().nth(si)?;
         let addr = o.bias.wrapping_add(sym.st_value as usize);
-        Some(Resolved { addr, size, obj_idx: oi })
+        Some(Resolved { addr, st_value: sym.st_value as usize, size, obj_idx: oi })
     };
 
     // ---- relocations (dependencies first: reverse scope order) ----------
@@ -919,7 +920,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
             };
             match r_type {
                 rt::RELATIVE => {
-                    put64(target, bias.wrapping_add(addend as usize) as u64);
+                    put64(target, (bias as i64).wrapping_add(addend) as u64);
                 }
                 rt::GLOB_DAT | rt::JUMP_SLOT => {
                     let v = resolved.as_ref().map(|r| r.addr).unwrap_or(0);
@@ -927,7 +928,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                 }
                 rt::ABS64 => {
                     let v = resolved.as_ref().map(|r| r.addr).unwrap_or(0);
-                    put64(target, v.wrapping_add(addend as usize) as u64);
+                    put64(target, (v as i64).wrapping_add(addend) as u64);
                 }
                 rt::COPY => {
                     if let Some(r) = &resolved {
