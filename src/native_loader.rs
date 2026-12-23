@@ -773,45 +773,31 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     let total_tls: usize = tls_offsets.iter().map(|o| (-*o) as usize).max().unwrap_or(0);
     let tcb_size: usize = 2048;
     let tls_region_len = align_up(total_tls, 16) + tcb_size;
-    let tls_region = #[cfg(target_arch = "aarch64")]
-    {
-        // On aarch64 Android 11 kernel 4.19, writing to tpidr_el0 is blocked
-        // (msr tpidr_el0 faults). We cannot set TP to our computed value.
-        // Instead, we read the inherited tpidr_el0 (set by the supervisor at
-        // fork) and mmap our TLS region at a FIXED address so that our
-        // computed `tp` equals the inherited tpidr_el0. Then we skip set_tp.
-        let inherited_tp = get_tp();
-        let inherited_tp = inherited_tp & !4095usize; // page-align down
-        let tls_region = inherited_tp.wrapping_sub(tls_region_len);
-        let r = unsafe {
-            libc::mmap(
-                tls_region as *mut libc::c_void,
-                tls_region_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
-                -1,
-                0,
-            )
-        };
-        if r == libc::MAP_FAILED {
-            anyhow::bail!("native loader: TLS MAP_FIXED at {tls_region:#x} failed (tpidr_el0={inherited_tp:#x})");
-        }
-        r as usize
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                tls_region_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        }
+    // On aarch64 Android 11 kernel 4.19, writing to tpidr_el0 is blocked
+    // (msr tpidr_el0 faults). We read the inherited tpidr_el0 (from fork)
+    // and mmap our TLS region MAP_FIXED so our computed `tp` equals the
+    // inherited tpidr_el0, then skip set_tp entirely.
+    let tls_fixed_addr = if cfg!(target_arch = "aarch64") {
+        let inherited_tp = get_tp() & !4095usize;
+        Some(inherited_tp.wrapping_sub(tls_region_len))
+    } else {
+        None
+    };
+    let tls_region = unsafe {
+        libc::mmap(
+            tls_fixed_addr.unwrap_or(core::ptr::null_mut()) as *mut libc::c_void,
+            tls_region_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS
+                | if tls_fixed_addr.is_some() { libc::MAP_FIXED } else { 0 },
+            -1,
+            0,
+        )
     };
     if tls_region == libc::MAP_FAILED {
+        if let Some(addr) = tls_fixed_addr {
+            anyhow::bail!("native loader: TLS MAP_FIXED at {addr:#x} failed (tpidr_el0 ~ {addr:#x}+{tls_region_len})");
+        }
         anyhow::bail!("native loader: TLS mmap failed");
     }
     let tp = (tls_region as usize) + align_up(total_tls, 16);
@@ -1149,19 +1135,14 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
 
     // ---- set TP and run init arrays ---------------------------------------
     if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] globals done, running inits"); }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
+    if cfg!(not(target_arch = "aarch64")) {
         let skip_tp = std::env::var_os("RUSTOOT_NATIVE_NO_TP").is_some();
         if !skip_tp {
             set_tp(tp);
         }
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // On aarch64 Android 11 kernel 4.19, msr tpidr_el0 is blocked.
-        // We mmap'd the TLS region MAP_FIXED so tp == inherited tpidr_el0;
-        // no set_tp call is needed.
-    }
+    // On aarch64: tpidr_el0 already == tp via MAP_FIXED TLS region,
+    // msr tpidr_el0 is blocked on this kernel so set_tp is intentionally skipped.
     if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] tp set, tp={tp:#x}", tp=tp); }
     let skip_inits = std::env::var_os("RUSTOOT_NATIVE_NO_INIT").is_some();
     if !skip_inits {
