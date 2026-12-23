@@ -75,9 +75,16 @@ struct SockFprog {
 /// Install the TRACE filter in the child. Must run after TRACEME and
 /// before execve. Allocation-free: the child is a forked child of a
 /// multithreaded process.
+fn errno() -> i32 {
+    #[cfg(target_os = "android")]
+    unsafe { *libc::__errno() }
+    #[cfg(not(target_os = "android"))]
+    unsafe { *libc::__errno_location() }
+}
+
 pub fn install_filter() -> Result<(), i32> {
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-        return Err(unsafe { *libc::__errno_location() });
+        return Err(errno());
     }
     const N: usize = TRACE_SYSCALLS.len();
     let mut prog = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; 2 * N + 2];
@@ -102,7 +109,7 @@ pub fn install_filter() -> Result<(), i32> {
         )
     };
     if r != 0 {
-        return Err(unsafe { *libc::__errno_location() });
+        return Err(errno());
     }
     Ok(())
 }
@@ -604,7 +611,7 @@ fn inject_mmap(pid: i32) -> Option<usize> {
         let mut info = SyscallInfo { op: 0xff, pad: [0; 3], arch: 0, ip: 0, sp: 0, data: [0; 8] };
         let rc = unsafe {
             libc::ptrace(
-                PTRACE_GET_SYSCALL_INFO as libc::c_uint,
+                PTRACE_GET_SYSCALL_INFO as _,
                 pid,
                 core::mem::size_of::<SyscallInfo>() as *mut c_void,
                 &mut info as *mut SyscallInfo as *mut c_void,
