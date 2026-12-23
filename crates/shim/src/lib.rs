@@ -827,13 +827,17 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
         set_errno((-fd) as c_int);
         return core::ptr::null_mut();
     }
-    let real = real_fn!("fdopen", FdopenReal);
-    if real.is_null() {
-        libc::close(fd as c_int);
-        set_errno(libc::ENOSYS);
-        return core::ptr::null_mut();
+    // Direct PLT call: the shim does not export fdopen, so the linker
+    // binds this to the guest libc's fdopen (dlsym'd pointers proved
+    // fatal under musl preloads; PLT calls work).
+    extern "C" {
+        fn fdopen(fd: c_int, mode: *const c_char) -> *mut c_void;
     }
-    (*real)(fd as c_int, mode)
+    let f = unsafe { fdopen(fd as c_int, mode) };
+    if f.is_null() {
+        libc::close(fd as c_int);
+    }
+    f
 }
 
 #[no_mangle]
@@ -1051,13 +1055,12 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut c_void {
         set_errno((-fd) as c_int);
         return core::ptr::null_mut();
     }
-    let real = real_fn!("fdopendir", FdopendirReal);
-    if real.is_null() {
-        libc::close(fd as c_int);
-        set_errno(libc::ENOSYS);
-        return core::ptr::null_mut();
+    // Direct PLT call (shim does not export fdopendir): binds to the
+    // guest libc. See fopen note on dlsym pointer calls under musl.
+    extern "C" {
+        fn fdopendir(fd: c_int) -> *mut c_void;
     }
-    let dirp = (*real)(fd as c_int);
+    let dirp = unsafe { fdopendir(fd as c_int) };
     dbg(&format!("opendir fdopendir -> {dirp:p}"));
     dirp
 }
