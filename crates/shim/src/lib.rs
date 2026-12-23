@@ -475,6 +475,67 @@ fn spin_unlock() {
     SYM_LOCK.store(false, Ordering::Release);
 }
 
+// ---------------------------------------------------------------------------
+// SIGSYS trap emulation
+//
+// Android's app seccomp policy TRAPS (SIGSYS) syscalls glibc uses at
+// startup but Bionic does not: set_robust_list (glibc __libc_early_init),
+// rseq (glibc ld.so registration), clone3 (pthread_create probe),
+// openat2 (glibc 2.41 dlopen). TRAP outranks any filter we could stack,
+// so we emulate at the signal layer: the handler rewrites the
+// ucontext to skip the `svc` and fabricate the return value the
+// caller expects (success for set_robust_list, -ENOSYS for the
+// probe-style calls glibc falls back from).
+// ---------------------------------------------------------------------------
+
+extern "C" fn sigsys_handler(
+    _sig: c_int,
+    info: *mut libc::siginfo_t,
+    uc: *mut c_void,
+) {
+    unsafe {
+        if info.is_null() || uc.is_null() {
+            return;
+        }
+        let si = &*info;
+        // si_code == SYS_SECCOMP (1) for seccomp traps.
+        if si.si_code != 1 {
+            libc::signal(libc::SIGSYS, libc::SIG_DFL);
+            libc::raise(libc::SIGSYS);
+            return;
+        }
+        let nr = si.si_syscall as i64;
+        let fake: i64 = match nr {
+            283 => 0,        // set_robust_list: pretend registered
+            293 => -38,      // rseq: ENOSYS (glibc tolerates)
+            435 => -38,      // clone3: ENOSYS (fall back to clone)
+            437 => -38,      // openat2: ENOSYS (fall back to openat)
+            _ => {
+                libc::signal(libc::SIGSYS, libc::SIG_DFL);
+                libc::raise(libc::SIGSYS);
+                return;
+            }
+        };
+        let ctx = &mut *(uc as *mut libc::ucontext_t);
+        ctx.uc_mcontext.regs[0] = fake as u64;
+        ctx.uc_mcontext.regs[32] += 4; // skip the `svc` instruction
+    }
+}
+
+extern "C" fn shim_init() {
+    unsafe {
+        let mut sa: libc::sigaction = core::mem::zeroed();
+        sa.sa_sigaction = sigsys_handler as usize;
+        sa.sa_flags = libc::SA_SIGINFO;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGSYS, &sa, core::ptr::null_mut());
+    }
+}
+
+#[used]
+#[link_section = ".init_array"]
+static SHIM_INIT: unsafe extern "C" fn() = shim_init;
+
 /// Address of one of our own exports, to detect RTLD_NEXT returning
 /// ourselves (observed with musl + PLT callers: the first real call
 /// then recurses/crashes instead of reaching the guest libc).
