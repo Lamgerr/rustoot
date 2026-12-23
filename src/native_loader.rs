@@ -179,11 +179,12 @@ fn find_lib(
 }
 
 fn map_object(obj: &mut Obj) -> Result<()> {
-    let (is_dyn, phdrs): (bool, Vec<goblin::elf::program_header::ProgramHeader>) = {
+    let (is_dyn, phdrs, entry_val): (bool, Vec<goblin::elf::program_header::ProgramHeader>, u64) = {
         let elf = obj.parse()?;
         (
             elf.header.e_type == goblin::elf::header::ET_DYN,
-            phdrs.iter().cloned().collect(),
+            elf.program_headers.iter().cloned().collect(),
+            elf.entry,
         )
     };
     let mut min_v = usize::MAX;
@@ -290,7 +291,7 @@ fn map_object(obj: &mut Obj) -> Result<()> {
             });
         }
     }
-    obj.entry = elf.entry;
+    obj.entry = entry_val;
     Ok(())
 }
 
@@ -922,7 +923,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
             };
             match r_type {
                 rt::RELATIVE => {
-                    put64(target, bias.wrapping_add(addend as usize));
+                    put64(target, bias.wrapping_add(addend as usize) as u64);
                 }
                 rt::GLOB_DAT | rt::JUMP_SLOT => {
                     let v = resolved.as_ref().map(|r| r.addr).unwrap_or(0);
@@ -930,7 +931,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                 }
                 rt::ABS64 => {
                     let v = resolved.as_ref().map(|r| r.addr).unwrap_or(0);
-                    put64(target, v.wrapping_add(addend as u64));
+                    put64(target, v.wrapping_add(addend as usize) as u64);
                 }
                 rt::COPY => {
                     if let Some(r) = &resolved {
