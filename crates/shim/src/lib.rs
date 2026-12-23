@@ -1558,32 +1558,61 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
     (*real)(h.as_ptr(), flags)
 }
 
+// Stateful fake identity: starts at the requested guest uid/gid and
+// tracks setuid/setgid calls so privilege-drop dances (e.g. apt's
+// _apt sandbox verification getuid()==setuid target) stay consistent
+// inside the guest's view. Real ownership stays the host uid.
+static CUR_UID: AtomicU32 = AtomicU32::new(u32::MAX);
+static CUR_GID: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn cur_uid() -> u32 {
+    let v = CUR_UID.load(Ordering::Relaxed);
+    if v == u32::MAX {
+        let g = guest_uid();
+        CUR_UID.store(g, Ordering::Relaxed);
+        g
+    } else {
+        v
+    }
+}
+
+fn cur_gid() -> u32 {
+    let v = CUR_GID.load(Ordering::Relaxed);
+    if v == u32::MAX {
+        let g = guest_gid();
+        CUR_GID.store(g, Ordering::Relaxed);
+        g
+    } else {
+        v
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn getuid() -> u32 {
-    guest_uid()
+    cur_uid()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn geteuid() -> u32 {
-    guest_uid()
+    cur_uid()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn getgid() -> u32 {
-    guest_gid()
+    cur_gid()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn getegid() -> u32 {
-    guest_gid()
+    cur_gid()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn getresuid(ruid: *mut u32, euid: *mut u32, suid: *mut u32) -> c_int {
     unsafe {
-        if !ruid.is_null() { *ruid = guest_uid(); }
-        if !euid.is_null() { *euid = guest_uid(); }
-        if !suid.is_null() { *suid = guest_uid(); }
+        if !ruid.is_null() { *ruid = cur_uid(); }
+        if !euid.is_null() { *euid = cur_uid(); }
+        if !suid.is_null() { *suid = cur_uid(); }
     }
     0
 }
@@ -1591,19 +1620,15 @@ pub unsafe extern "C" fn getresuid(ruid: *mut u32, euid: *mut u32, suid: *mut u3
 #[no_mangle]
 pub unsafe extern "C" fn getresgid(rgid: *mut u32, egid: *mut u32, sgid: *mut u32) -> c_int {
     unsafe {
-        if !rgid.is_null() { *rgid = guest_gid(); }
-        if !egid.is_null() { *egid = guest_gid(); }
-        if !sgid.is_null() { *sgid = guest_gid(); }
+        if !rgid.is_null() { *rgid = cur_gid(); }
+        if !egid.is_null() { *egid = cur_gid(); }
+        if !sgid.is_null() { *sgid = cur_gid(); }
     }
     0
 }
 
-// Privilege drops to anything other than the faked identity are
-// absorbed: the process really runs as the host uid, and the guest
-// asked for the faked one. Returning success mirrors fakechroot.
 #[no_mangle]
 pub unsafe extern "C" fn getgroups(size: c_int, list: *mut u32) -> c_int {
-    let gid = guest_gid();
     if list.is_null() || size == 0 {
         return 1;
     }
@@ -1611,7 +1636,7 @@ pub unsafe extern "C" fn getgroups(size: c_int, list: *mut u32) -> c_int {
         set_errno(libc::EINVAL);
         return -1;
     }
-    unsafe { *list = gid };
+    unsafe { *list = cur_gid() };
     1
 }
 
@@ -1623,7 +1648,7 @@ pub unsafe extern "C" fn setgroups(_size: c_int, _list: *const u32) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn getgrouplist(
     _name: *const c_char,
-    base_gid: u32,
+    _base_gid: u32,
     groups: *mut u32,
     ngroups: *mut c_int,
 ) -> c_int {
@@ -1636,28 +1661,76 @@ pub unsafe extern "C" fn getgrouplist(
             return -1;
         }
         if !groups.is_null() {
-            *groups = guest_gid();
+            *groups = cur_gid();
         }
-        let _ = base_gid;
         *ngroups = 1;
     }
     1
 }
 
-macro_rules! setid_noop {
-    ($export:ident, $realname:literal) => {
-        #[no_mangle]
-        pub unsafe extern "C" fn $export(_id: u32) -> c_int {
-            0
-        }
-    };
+#[no_mangle]
+pub unsafe extern "C" fn setuid(v: u32) -> c_int {
+    CUR_UID.store(v, Ordering::Relaxed);
+    0
 }
-setid_noop!(setuid, "setuid");
-setid_noop!(seteuid, "seteuid");
-setid_noop!(setgid, "setgid");
-setid_noop!(setegid, "setegid");
-setid_noop!(setreuid, "setreuid");
-setid_noop!(setregid, "setregid");
+
+#[no_mangle]
+pub unsafe extern "C" fn seteuid(v: u32) -> c_int {
+    CUR_UID.store(v, Ordering::Relaxed);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn setgid(v: u32) -> c_int {
+    CUR_GID.store(v, Ordering::Relaxed);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn setegid(v: u32) -> c_int {
+    CUR_GID.store(v, Ordering::Relaxed);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn setreuid(ruid: u32, euid: u32) -> c_int {
+    if euid != u32::MAX {
+        CUR_UID.store(euid, Ordering::Relaxed);
+    } else if ruid != u32::MAX {
+        CUR_UID.store(ruid, Ordering::Relaxed);
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn setregid(rgid: u32, egid: u32) -> c_int {
+    if egid != u32::MAX {
+        CUR_GID.store(egid, Ordering::Relaxed);
+    } else if rgid != u32::MAX {
+        CUR_GID.store(rgid, Ordering::Relaxed);
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn setresuid(ruid: u32, euid: u32, _suid: u32) -> c_int {
+    if euid != u32::MAX {
+        CUR_UID.store(euid, Ordering::Relaxed);
+    } else if ruid != u32::MAX {
+        CUR_UID.store(ruid, Ordering::Relaxed);
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn setresgid(rgid: u32, egid: u32, _sgid: u32) -> c_int {
+    if egid != u32::MAX {
+        CUR_GID.store(egid, Ordering::Relaxed);
+    } else if rgid != u32::MAX {
+        CUR_GID.store(rgid, Ordering::Relaxed);
+    }
+    0
+}
 
 // Ownership changes under the rootfs would fail host-side (real uid
 // owns the files); the guest-visible result is success, like
@@ -1697,7 +1770,10 @@ pub unsafe extern "C" fn fchownat(dirfd: c_int, path: *const c_char, uid: u32, g
     0
 }
 
-// getpwuid for the faked identity: root entry with guest shell/home.
+// ---------------------------------------------------------------------------
+// passwd lookup against the GUEST /etc/passwd (translated, raw reads).
+// ---------------------------------------------------------------------------
+
 #[repr(C)]
 struct Passwd {
     pw_name: *const c_char,
@@ -1709,25 +1785,209 @@ struct Passwd {
     pw_shell: *const c_char,
 }
 
-static mut ROOT_PASSWD: Passwd = Passwd {
-    pw_name: b"root\0".as_ptr() as *const c_char,
-    pw_passwd: b"x\0".as_ptr() as *const c_char,
+struct PwEntry {
+    name: String,
+    passwd: String,
+    uid: u32,
+    gid: u32,
+    gecos: String,
+    dir: String,
+    shell: String,
+}
+
+fn root_entry() -> PwEntry {
+    PwEntry {
+        name: env_get("USER").filter(|s| !s.is_empty()).unwrap_or_else(|| "root".to_string()),
+        passwd: "x".to_string(),
+        uid: 0,
+        gid: 0,
+        gecos: "root".to_string(),
+        dir: "/root".to_string(),
+        shell: guest_shell().to_string(),
+    }
+}
+
+fn read_guest_passwd() -> Vec<PwEntry> {
+    let host = resolve_final_host(&to_host("/etc/passwd"));
+    let fd = raw_openat(&host, libc::O_RDONLY | libc::O_CLOEXEC);
+    if fd < 0 {
+        return Vec::new();
+    }
+    let mut data: Vec<u8> = Vec::new();
+    loop {
+        let mut buf = [0u8; 4096];
+        let n = raw_syscall4(libc::SYS_read as i64, fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0);
+        if n <= 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n as usize]);
+    }
+    unsafe { libc::close(fd) };
+    let text = String::from_utf8_lossy(&data).into_owned();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.splitn(7, ':').collect();
+        if f.len() < 7 {
+            continue;
+        }
+        let (Ok(uid), Ok(gid)) = (f[2].parse::<u32>(), f[3].parse::<u32>()) else {
+            continue;
+        };
+        out.push(PwEntry {
+            name: f[0].to_string(),
+            passwd: f[1].to_string(),
+            uid,
+            gid,
+            gecos: f[4].to_string(),
+            dir: f[5].to_string(),
+            shell: f[6].to_string(),
+        });
+    }
+    out
+}
+
+fn find_pw_by_uid(uid: u32) -> Option<PwEntry> {
+    if uid == 0 {
+        if let Some(e) = read_guest_passwd().into_iter().find(|e| e.uid == 0) {
+            return Some(e);
+        }
+        return Some(root_entry());
+    }
+    read_guest_passwd().into_iter().find(|e| e.uid == uid)
+}
+
+fn find_pw_by_name(name: &str) -> Option<PwEntry> {
+    if let Some(e) = read_guest_passwd().into_iter().find(|e| e.name == name) {
+        return Some(e);
+    }
+    let guest_user = env_get("USER").unwrap_or_default();
+    if name == "root" || name == guest_user {
+        return Some(root_entry());
+    }
+    None
+}
+
+static mut PW_STRUCT: Passwd = Passwd {
+    pw_name: core::ptr::null(),
+    pw_passwd: core::ptr::null(),
     pw_uid: 0,
     pw_gid: 0,
-    pw_gecos: b"root\0".as_ptr() as *const c_char,
-    pw_dir: b"/root\0".as_ptr() as *const c_char,
-    pw_shell: b"/bin/sh\0".as_ptr() as *const c_char,
+    pw_gecos: core::ptr::null(),
+    pw_dir: core::ptr::null(),
+    pw_shell: core::ptr::null(),
 };
+static mut PW_STORAGE: [u8; 4096] = [0; 4096];
+
+fn fill_static_pw(e: &PwEntry) -> *mut Passwd {
+    unsafe {
+        let mut off = 0usize;
+        let mut put = |s: &str, storage: &mut [u8; 4096], off: &mut usize| -> *const c_char {
+            let bytes = s.as_bytes();
+            let start = *off;
+            storage[start..start + bytes.len()].copy_from_slice(bytes);
+            storage[start + bytes.len()] = 0;
+            *off += bytes.len() + 1;
+            storage.as_ptr().add(start) as *const c_char
+        };
+        PW_STRUCT.pw_name = put(&e.name, &mut PW_STORAGE, &mut off);
+        PW_STRUCT.pw_passwd = put(&e.passwd, &mut PW_STORAGE, &mut off);
+        PW_STRUCT.pw_uid = e.uid;
+        PW_STRUCT.pw_gid = e.gid;
+        PW_STRUCT.pw_gecos = put(&e.gecos, &mut PW_STORAGE, &mut off);
+        PW_STRUCT.pw_dir = put(&e.dir, &mut PW_STORAGE, &mut off);
+        PW_STRUCT.pw_shell = put(&e.shell, &mut PW_STORAGE, &mut off);
+        &raw mut PW_STRUCT
+    }
+}
+
+fn pack_pw_r(e: &PwEntry, pwd: *mut Passwd, buf: *mut c_char, buflen: usize, result: *mut *mut Passwd) -> c_int {
+    let need = e.name.len() + e.passwd.len() + e.gecos.len() + e.dir.len() + e.shell.len() + 5;
+    if need > buflen {
+        set_errno(libc::ERANGE);
+        return libc::ERANGE;
+    }
+    unsafe {
+        let mut off = 0usize;
+        let mut put = |s: &str, off: &mut usize| -> *const c_char {
+            let bytes = s.as_bytes();
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.add(*off) as *mut u8, bytes.len());
+            *buf.add(*off + bytes.len()) = 0;
+            let p = buf.add(*off) as *const c_char;
+            *off += bytes.len() + 1;
+            p
+        };
+        (*pwd).pw_name = put(&e.name, &mut off);
+        (*pwd).pw_passwd = put(&e.passwd, &mut off);
+        (*pwd).pw_uid = e.uid;
+        (*pwd).pw_gid = e.gid;
+        (*pwd).pw_gecos = put(&e.gecos, &mut off);
+        (*pwd).pw_dir = put(&e.dir, &mut off);
+        (*pwd).pw_shell = put(&e.shell, &mut off);
+        if !result.is_null() {
+            *result = pwd;
+        }
+    }
+    0
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn getpwuid(uid: u32) -> *mut c_void {
-    if uid == guest_uid() && uid == 0 {
-        ROOT_PASSWD.pw_shell = guest_shell().as_ptr() as *const c_char;
-        return &raw mut ROOT_PASSWD as *mut c_void;
+    match find_pw_by_uid(uid) {
+        Some(e) => fill_static_pw(&e) as *mut c_void,
+        None => core::ptr::null_mut(),
     }
-    type R = unsafe extern "C" fn(u32) -> *mut c_void;
-    let real = real_fn!("getpwuid", R);
-    if real.is_null() { return core::ptr::null_mut(); }
-    (*real)(uid)
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn getpwnam(name: *const c_char) -> *mut c_void {
+    let Some(n) = cstr(name) else { return core::ptr::null_mut() };
+    match find_pw_by_name(&n) {
+        Some(e) => fill_static_pw(&e) as *mut c_void,
+        None => core::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getpwuid_r(
+    uid: u32,
+    pwd: *mut Passwd,
+    buf: *mut c_char,
+    buflen: usize,
+    result: *mut *mut Passwd,
+) -> c_int {
+    if pwd.is_null() || buf.is_null() {
+        return libc::EINVAL;
+    }
+    match find_pw_by_uid(uid) {
+        Some(e) => pack_pw_r(&e, pwd, buf, buflen, result),
+        None => {
+            if !result.is_null() {
+                unsafe { *result = core::ptr::null_mut() };
+            }
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getpwnam_r(
+    name: *const c_char,
+    pwd: *mut Passwd,
+    buf: *mut c_char,
+    buflen: usize,
+    result: *mut *mut Passwd,
+) -> c_int {
+    if pwd.is_null() || buf.is_null() {
+        return libc::EINVAL;
+    }
+    let Some(n) = cstr(name) else { return libc::EINVAL };
+    match find_pw_by_name(&n) {
+        Some(e) => pack_pw_r(&e, pwd, buf, buflen, result),
+        None => {
+            if !result.is_null() {
+                unsafe { *result = core::ptr::null_mut() };
+            }
+            0
+        }
+    }
+}
