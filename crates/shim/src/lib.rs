@@ -31,7 +31,7 @@ use alloc::{format, vec};
 use core::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use core::ptr;
 
@@ -1816,7 +1816,7 @@ fn read_guest_passwd() -> Vec<PwEntry> {
     let mut data: Vec<u8> = Vec::new();
     loop {
         let mut buf = [0u8; 4096];
-        let n = raw_syscall4(libc::SYS_read as i64, fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0);
+        let n = unsafe { raw_syscall4(libc::SYS_read as i64, fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0) };
         if n <= 0 {
             break;
         }
