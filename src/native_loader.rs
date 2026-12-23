@@ -360,9 +360,9 @@ core::arch::global_asm!(
     ".type rustoot_run_guest, %function",
     "rustoot_run_guest:",
     "sub sp, sp, #64",
-    "str x22, [sp, #0]",
-    "str x23, [sp, #8]",
-    "str x21, [sp, #16]",
+    "str x3, [sp, #0]",
+    "str x4, [sp, #8]",
+    "str x2, [sp, #16]",
     "str x19, [sp, #24]",
     "str x20, [sp, #32]",
     "str x5, [sp, #40]",
@@ -1510,6 +1510,12 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         TLS_DTV = dtv_base + 16;
     }
     let tp_arg = if cfg!(target_arch = "x86_64") && skip_tp { 0 } else { tp };
+    if debug {
+        eprintln!(
+            "[native] jump args entry={entry:#x} stack={stack:#x} fini={:#x} tp={tp_arg:#x} init_ptr={:#x} init_len={init_len} templates_ptr={:#x}",
+            stub_dl_fini as usize, init_ptr as usize, templates_ptr as usize
+        );
+    }
     unsafe {
         rustoot_run_guest(
             init_ptr,

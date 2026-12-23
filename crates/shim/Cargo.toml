@@ -9,6 +9,8 @@ rust-version = "1.85"
 [lib]
 name = "rustoot_shim"
 crate-type = ["cdylib"]
+test = false
+doctest = false
 
 [dependencies]
 libc = "0.2"

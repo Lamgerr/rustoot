@@ -610,6 +610,28 @@ fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
                 sup_log_hex("[trace] SIGSEGV sp=", regs.v[sp_i]);
                 #[cfg(target_arch = "aarch64")]
                 sup_log_hex("[trace] SIGSEGV lr=", regs.v[30]);
+                #[cfg(target_arch = "aarch64")]
+                {
+                    sup_log_hex("[trace] SIGSEGV x0=", regs.v[0]);
+                    sup_log_hex("[trace] SIGSEGV x21=", regs.v[21]);
+                    sup_log_hex("[trace] SIGSEGV x22=", regs.v[22]);
+                    sup_log_hex("[trace] SIGSEGV x23=", regs.v[23]);
+                    let pc = regs.v[pc_i];
+                    if let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) {
+                        for line in maps.lines() {
+                            let range = match line.split_whitespace().next() { Some(r) => r, None => continue };
+                            let (lo, hi) = match range.split_once('-') { Some(v) => v, None => continue };
+                            let lo = u64::from_str_radix(lo, 16).unwrap_or(0);
+                            let hi = u64::from_str_radix(hi, 16).unwrap_or(0);
+                            if pc >= lo && pc < hi {
+                                sup_write("[trace] SIGSEGV pc-map: ");
+                                sup_write(line);
+                                sup_write("\n");
+                                break;
+                            }
+                        }
+                    }
+                }
                 #[cfg(target_arch = "x86_64")]
                 {
                     sup_log_hex("[trace] SIGSEGV rbp=", regs.v[4]);
