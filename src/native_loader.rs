@@ -1177,7 +1177,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
     let mut old_segv: libc::sigaction = unsafe { core::mem::zeroed() };
     let mut new_segv: libc::sigaction = unsafe { core::mem::zeroed() };
-    new_segv.sa_sigaction = crash_handler as *const libc::sighandler_t;
+    new_segv.sa_sigaction = crash_handler as usize;
     new_segv.sa_flags = libc::SA_SIGINFO;
     unsafe {
         let _ = libc::sigaction(libc::SIGSEGV, &new_segv, &mut old_segv);
