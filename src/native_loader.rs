@@ -992,7 +992,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                     put64(target, provider["_dl_tlsdesc_return"] as u64);
                     puti64(target + 8, arg);
                     // Skip the argument slot (8 bytes ahead) to avoid re-processing
-                    done_offsets.insert(target + 8);
+                    done_offsets.insert((target + 8) as u64);
                 }
                 0 => {}
                 other => {
