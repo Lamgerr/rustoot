@@ -537,21 +537,37 @@ fn align_up(x: usize, a: usize) -> usize {
 }
 
 unsafe fn jump_to(entry: usize, sp: usize, argc: i32, argv: usize, envp: usize) -> ! {
+    // aarch64 _start ABI: x0=argc, x1=argv, x2=envp, sp=stack top.
+    // Every named operand is referenced in the template so the
+    // compiler keeps them live and places them exactly.
     #[cfg(target_arch = "aarch64")]
     core::arch::asm!(
         "mov sp, {sp_reg}",
+        "mov x0, {argc_reg}",
+        "mov x1, {argv_reg}",
+        "mov x2, {envp_reg}",
         "mov x30, #0",
         "br {entry}",
         sp_reg = in(reg) sp,
+        argc_reg = in(reg) argc as usize,
+        argv_reg = in(reg) argv,
+        envp_reg = in(reg) envp,
         entry = in(reg) entry,
         options(noreturn)
     );
+    // x86_64 SysV _start ABI: rdi=argc, rsi=argv, rdx=envp.
     #[cfg(target_arch = "x86_64")]
     core::arch::asm!(
         "mov rsp, {sp_reg}",
+        "mov rdi, {argc_reg}",
+        "mov rsi, {argv_reg}",
+        "mov rdx, {envp_reg}",
         "xor rbp, rbp",
         "jmp {entry}",
         sp_reg = in(reg) sp,
+        argc_reg = in(reg) argc as usize,
+        argv_reg = in(reg) argv,
+        envp_reg = in(reg) envp,
         entry = in(reg) entry,
         options(noreturn)
     );
@@ -1153,7 +1169,11 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         let stack_slice = unsafe { core::slice::from_raw_parts(stack as *const u64, 8) };
         eprintln!("[native] stack[0..8]: {:?}", stack_slice);
     }
-    unsafe { jump_to(entry, stack) }
+    let argc = req.argv.len();
+    // Stack layout from build_stack: [argc][argv.., NULL][envp.., NULL][auxv]
+    let argv_ptr = stack + 8;
+    let envp_ptr = stack + 8 + (argc + 1) * 8;
+    unsafe { jump_to(entry, stack, argc as i32, argv_ptr, envp_ptr) }
     Ok(())
 }
 
