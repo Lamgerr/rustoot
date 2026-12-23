@@ -832,7 +832,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
     let resolve_name = |name: &str, objects: &[Obj]| -> Option<Resolved> {
         if let Some(addr) = provider.get(name) {
-            return Some(Resolved { addr: *addr, size: 0, obj_idx: usize::MAX });
+            return Some(Resolved { addr: *addr, st_value: 0, size: 0, obj_idx: usize::MAX });
         }
         let (oi, si, size) = *index.get(name)?;
         let o = &objects[oi];
