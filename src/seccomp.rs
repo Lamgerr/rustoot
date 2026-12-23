@@ -153,7 +153,6 @@ fn base_allowlist() -> Vec<i64> {
         libc::SYS_sched_getaffinity,
         libc::SYS_sched_setaffinity,
         libc::SYS_getcpu,
-        libc::SYS_getpgrp,
         libc::SYS_getpgid,
         libc::SYS_setpgid,
         libc::SYS_getsid,
@@ -214,6 +213,11 @@ fn dedup_sorted(mut v: Vec<i64>) -> Vec<i64> {
 pub fn default_allowlist() -> Vec<i64> {
     let mut v = base_allowlist();
     v.extend(x86_only_allowlist());
+    // getpgrp: no libc constant on Android; numeric per-arch fallback.
+    #[cfg(target_arch = "aarch64")]
+    v.push(155);
+    #[cfg(target_arch = "x86_64")]
+    v.push(libc::SYS_getpgrp as i64);
     dedup_sorted(v)
 }
 
