@@ -776,16 +776,20 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
     let total_tls: usize = tls_offsets.iter().map(|o| (-*o) as usize).max().unwrap_or(0);
     let tcb_size: usize = 2048;
-    let tls_region_len = align_up(total_tls, 16) + tcb_size;
+    // On aarch64 we need align_up(total_tls,16) to be a multiple of 4096 so
+    // that tls_region = inherited_tp - align_up(total_tls,16) is page-aligned
+    // for mmap(MAP_FIXED). Pad total_tls up to a page multiple.
+    let total_tls_padded = align_up(total_tls, 4096);
+    let tls_region_len = total_tls_padded + tcb_size;
     // On aarch64 Android 11 kernel 4.19, writing to tpidr_el0 is blocked
     // (msr tpidr_el0 faults). We read the inherited tpidr_el0 (from fork)
     // and mmap our TLS region MAP_FIXED so our computed `tp` equals the
     // inherited tpidr_el0, then skip set_tp entirely.
     let tls_fixed_addr = if cfg!(target_arch = "aarch64") {
         let inherited_tp = get_tp() & !4095usize;
-        // Need tp == inherited_tp. tp = tls_region + align_up(total_tls,16),
-        // so tls_region = inherited_tp - align_up(total_tls,16).
-        Some(inherited_tp.wrapping_sub(align_up(total_tls, 16)))
+        // Need tp == inherited_tp. tp = tls_region + total_tls_padded,
+        // so tls_region = inherited_tp - total_tls_padded (page-aligned).
+        Some(inherited_tp.wrapping_sub(total_tls_padded))
     } else {
         None
     };
@@ -806,7 +810,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         }
         anyhow::bail!("native loader: TLS mmap failed");
     }
-    let tp = (tls_region as usize) + align_up(total_tls, 16);
+    let tp = (tls_region as usize) + total_tls_padded;
     // Copy templates + record blocks.
     let mut templates: Vec<(isize, usize, usize)> = Vec::new();
     for (i, o) in objects.iter_mut().enumerate() {
