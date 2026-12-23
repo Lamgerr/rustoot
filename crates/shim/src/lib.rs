@@ -532,18 +532,24 @@ fn real_symbol(name: &str) -> usize {
         let cname = CString::new(name).unwrap();
         let own = own_symbol_addr(name);
         let mut p = 0usize;
-        // Prefer handle-scoped dlsym on the guest libc: unambiguous,
-        // immune to RTLD_NEXT caller-detection quirks.
-        let handle = guest_libc_handle();
-        if handle != 0 {
-            p = libc::dlsym(handle as *mut c_void, cname.as_ptr()) as usize;
-            dbg(&format!("real_symbol handle-dlsym {name} -> {p:#x}"));
+        // Prefer RTLD_NEXT: it yields the FIRST (initialized) copy of
+        // the guest libc. Handle-scoped dlsym via a path/saonme dlopen
+        // can return a second, uninitialized copy under musl, whose
+        // functions die on first TLS/malloc use (observed SIGBUS in
+        // fdopendir). Self-address guard rejects RTLD_NEXT=cursor.
+        let q = libc::dlsym(libc::RTLD_NEXT, cname.as_ptr()) as usize;
+        dbg(&format!("real_symbol RTLD_NEXT {name} -> {q:#x} (own={own:#x})"));
+        if q != 0 && q != own {
+            p = q;
         }
-        if p == 0 || p == own {
-            let q = libc::dlsym(libc::RTLD_NEXT, cname.as_ptr()) as usize;
-            dbg(&format!("real_symbol RTLD_NEXT {name} -> {q:#x} (own={own:#x})"));
-            if q != 0 && q != own {
-                p = q;
+        if p == 0 {
+            let handle = guest_libc_handle();
+            if handle != 0 {
+                p = libc::dlsym(handle as *mut c_void, cname.as_ptr()) as usize;
+                dbg(&format!("real_symbol handle-dlsym {name} -> {p:#x}"));
+                if p == own {
+                    p = 0;
+                }
             }
         }
         for slot in SYM_SLOTS.iter_mut() {
@@ -1132,6 +1138,7 @@ unsafe fn execve_translated(
     let root = rootfs().to_string();
     let guest_abs_path = guest_abs(guest_path, libc::AT_FDCWD);
     let host_path = resolve_final_host(&to_host(&guest_abs_path));
+    dbg(&format!("execve_translated guest={guest_path} abs={guest_abs_path} host={host_path}"));
 
     // Build owned copies of argv/envp (caller pointers may be anywhere).
     let mut argv_owned: Vec<CString> = Vec::new();
