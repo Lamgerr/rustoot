@@ -18,6 +18,7 @@
 //! bug degrades to the proven path instead of a broken guest.
 
 use anyhow::{Context, Result};
+use std::ffi::CString;
 use goblin::elf::dynamic::DT_NULL;
 use goblin::elf::program_header::{PT_DYNAMIC, PT_LOAD, PT_TLS};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -122,14 +123,14 @@ impl Obj {
     fn soname_of(&self) -> Option<String> {
         self.parse().ok().and_then(|e| e.soname.map(|s| s.to_string()))
     }
-    fn dyns(&self) -> Result<Vec<(i64, u64)>> {
+    fn dyns(&self) -> Result<Vec<(u64, u64)>> {
         let elf = self.parse()?;
         match &elf.dynamic {
             Some(d) => Ok(d.dyns.iter().map(|d| (d.d_tag, d.d_val)).collect()),
             None => Ok(Vec::new()),
         }
     }
-    fn dyn_val(&self, tag: i64) -> Option<u64> {
+    fn dyn_val(&self, tag: u64) -> Option<u64> {
         self.dyns().ok()?.into_iter().find(|(t, _)| *t == tag).map(|(_, v)| v)
     }
 }
@@ -178,11 +179,16 @@ fn find_lib(
 }
 
 fn map_object(obj: &mut Obj) -> Result<()> {
-    let elf = obj.parse()?;
-    let is_dyn = elf.header.e_type == goblin::elf::header::ET_DYN;
+    let (is_dyn, phdrs): (bool, Vec<goblin::elf::program_header::ProgramHeader>) = {
+        let elf = obj.parse()?;
+        (
+            elf.header.e_type == goblin::elf::header::ET_DYN,
+            phdrs.iter().cloned().collect(),
+        )
+    };
     let mut min_v = usize::MAX;
     let mut max_v = 0usize;
-    for ph in elf.program_headers.iter().filter(|p| p.p_type == PT_LOAD) {
+    for ph in phdrs.iter().filter(|p| p.p_type == PT_LOAD) {
         min_v = min_v.min(ph.p_vaddr as usize);
         max_v = max_v.max((ph.p_vaddr + ph.p_memsz) as usize);
     }
@@ -234,7 +240,7 @@ fn map_object(obj: &mut Obj) -> Result<()> {
     };
     let _ = map_addr;
     obj.bias = bias;
-    for ph in elf.program_headers.iter().filter(|p| p.p_type == PT_LOAD) {
+    for ph in phdrs.iter().filter(|p| p.p_type == PT_LOAD) {
         let seg_addr = page_down(bias.wrapping_add(ph.p_vaddr as usize));
         let seg_len = page_up(ph.p_memsz as usize + (ph.p_vaddr as usize - page_down(ph.p_vaddr as usize)));
         let mut prot = 0i32;
@@ -523,6 +529,7 @@ fn provider_symbols() -> HashMap<String, usize> {
 // loader core
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Resolved {
     addr: usize,
     size: u64,
@@ -560,7 +567,7 @@ fn set_tp(tp: usize) {
     unsafe {
         libc::syscall(
             libc::SYS_arch_prctl as libc::c_long,
-            libc::ARCH_SET_FS as libc::c_long,
+            0x1002 as libc::c_long,
             tp,
         );
     }
@@ -720,19 +727,6 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     // Offsets descending from TP (blocks below TCB).
     let mut tls_offsets: Vec<isize> = vec![0; objects.len()];
     {
-        let mut cursor: isize = 0;
-        for i in (0..objects.len()).rev() {
-            if let Some(tls) = &objects[i].tls {
-                let align = tls.align.max(16);
-                cursor = -align_up(((-cursor) as usize).saturating_add(tls.memsz), align) as isize;
-                // align_up absolute value then negate: recompute cleanly:
-                let abs = align_up(((-cursor) as usize), align) + tls.memsz;
-                // simpler recompute below via total walk (kept deterministic)
-                let _ = abs;
-                tls_offsets[i] = cursor;
-            }
-        }
-        // Recompute deterministically (descending from TP=0):
         let mut used: usize = 0;
         for i in (0..objects.len()).rev() {
             if let Some(tls) = &objects[i].tls {
@@ -847,7 +841,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         let (oi, si, size) = *index.get(name)?;
         let o = &objects[oi];
         let elf = o.parse().ok()?;
-        let sym = elf.dynsyms.get_at(si)?;
+        let sym = elf.dynsyms.iter().nth(si)?;
         let addr = o.bias.wrapping_add(sym.st_value as usize);
         Some(Resolved { addr, size, obj_idx: oi })
     };
@@ -895,7 +889,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
             };
             let own_defined: Option<Resolved> = if r_sym > 0 {
                 let elf = objects[oi].parse()?;
-                if let Some(sym) = elf.dynsyms.get_at(r_sym) {
+                if let Some(sym) = elf.dynsyms.iter().nth(r_sym) {
                     if sym.st_shndx != 0 {
                         Some(Resolved {
                             addr: bias.wrapping_add(sym.st_value as usize),
@@ -928,7 +922,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
             };
             match r_type {
                 rt::RELATIVE => {
-                    put64(target, bias.wrapping_add(addend as u64));
+                    put64(target, bias.wrapping_add(addend as usize));
                 }
                 rt::GLOB_DAT | rt::JUMP_SLOT => {
                     let v = resolved.as_ref().map(|r| r.addr).unwrap_or(0);
@@ -953,7 +947,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                     }
                 }
                 rt::IRELATIVE => {
-                    let resolver = bias.wrapping_add(addend as u64);
+                    let resolver = bias.wrapping_add(addend as usize);
                     let fun: unsafe extern "C" fn() -> usize =
                         unsafe { core::mem::transmute(resolver) };
                     let v = unsafe { fun() };
@@ -966,7 +960,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                     };
                     puti64(target, v);
                 }
-                rt::TLS_DTPREL64 => {
+                rt::TLS_DTPOFF64 => {
                     let v = match &resolved {
                         Some(r) => {
                             let block = if r.obj_idx == usize::MAX {
