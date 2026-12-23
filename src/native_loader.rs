@@ -225,7 +225,7 @@ fn map_object(obj: &mut Obj) -> Result<()> {
                 lo as *mut libc::c_void,
                 span,
                 libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | 0x100000 /* MAP_FIXED_NOREPLACE */,
                 -1,
                 0,
             )
