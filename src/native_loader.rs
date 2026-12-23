@@ -799,6 +799,23 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         }
     }
 
+    // Build the initial stack before the aarch64 TLS MAP_FIXED below.
+    // The request's argv/env live in heap boxes that can sit next to the
+    // inherited TLS page; mapping over them empties the vectors we need
+    // at jump time.
+    let stack = build_stack(req, &objects)?;
+    let argc = req.argv.len();
+    unsafe {
+        EXPORT_DL_STACK_END = stack as *mut std::ffi::c_void;
+        EXPORT_LIBC_STACK_END = stack as *mut std::ffi::c_void;
+    }
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
+        let stack_slice = unsafe { core::slice::from_raw_parts(stack as *const u64, 8) };
+        eprintln!("[native] argv: {:?}", req.argv);
+        eprintln!("[native] env count: {}", req.env.len());
+        eprintln!("[native] stack[0..8]: {:?}", stack_slice);
+    }
+
     // ---- TLS layout (glibc variant I) ------------------------------------
     if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] segments mapped"); }
     let mut next_tls_idx = 1usize;
@@ -823,22 +840,24 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
     let total_tls: usize = tls_offsets.iter().map(|o| (-*o) as usize).max().unwrap_or(0);
     let tcb_size: usize = 2048;
-    // On aarch64 we need align_up(total_tls,16) to be a multiple of 4096 so
-    // that tls_region = inherited_tp - align_up(total_tls,16) is page-aligned
-    // for mmap(MAP_FIXED). Pad total_tls up to a page multiple.
     let total_tls_padded = align_up(total_tls, 4096);
-    let tls_region_len = total_tls_padded + tcb_size;
     // On aarch64 Android 11 kernel 4.19, writing to tpidr_el0 is blocked
     // (msr tpidr_el0 faults). We read the inherited tpidr_el0 (from fork)
     // and mmap our TLS region MAP_FIXED so our computed `tp` equals the
     // inherited tpidr_el0, then skip set_tp entirely.
-    let tls_fixed_addr = if cfg!(target_arch = "aarch64") {
-        let inherited_tp = get_tp() & !4095usize;
-        // Need tp == inherited_tp. tp = tls_region + total_tls_padded,
-        // so tls_region = inherited_tp - total_tls_padded (page-aligned).
-        Some(inherited_tp.wrapping_sub(total_tls_padded))
+    //
+    // Keep the exact (possibly unaligned) inherited TP: masking it to a
+    // page boundary shifts every TPREL access by the discarded bits.
+    let inherited_tp: Option<usize> = if cfg!(target_arch = "aarch64") {
+        Some(get_tp())
     } else {
         None
+    };
+    let tls_fixed_addr = inherited_tp
+        .map(|itp| page_down(itp.wrapping_sub(total_tls_padded)));
+    let tls_region_len = match (tls_fixed_addr, inherited_tp) {
+        (Some(start), Some(itp)) => page_up(itp.wrapping_add(tcb_size)) - start,
+        _ => total_tls_padded + tcb_size,
     };
     let tls_region = unsafe {
         libc::mmap(
@@ -857,7 +876,10 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         }
         anyhow::bail!("native loader: TLS mmap failed");
     }
-    let tp = (tls_region as usize) + total_tls_padded;
+    let tp = inherited_tp.unwrap_or((tls_region as usize) + total_tls_padded);
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
+        eprintln!("[native] tls region={:#x} len={tls_region_len:#x} inherited_tp={inherited_tp:?} tp={tp:#x}", tls_region as usize);
+    }
     // Copy templates + record blocks.
     let mut templates: Vec<(isize, usize, usize)> = Vec::new();
     for (i, o) in objects.iter_mut().enumerate() {
@@ -1235,7 +1257,9 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     extern "C" fn crash_handler(_signo: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) -> ! {
         unsafe {
             if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
-                let addr = *(info.add(4) as *const usize);
+                // siginfo_t: si_signo/errno/code are three ints, then
+                // padding, then the union at offset 16 (si_addr for faults).
+                let addr = *((info as *const u8).add(16) as *const usize);
                 let words = ctx as *const u64;
                 eprintln!("[native] SIGSEGV si_addr={:#x}", addr);
                 let mut i = 0usize;
@@ -1305,24 +1329,13 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
     }
 
-    // ---- initial stack -----------------------------------------------------
-    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] inits done, building stack"); }
-    let stack = build_stack(req, &objects)?;
-    unsafe {
-        EXPORT_DL_STACK_END = stack as *mut std::ffi::c_void;
-        EXPORT_LIBC_STACK_END = stack as *mut std::ffi::c_void;
-    }
+    // ---- jump --------------------------------------------------------------
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] inits done, jumping"); }
     let main_obj = &objects[0];
     let entry = main_obj.bias.wrapping_add(main_obj.entry as usize);
     if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
         eprintln!("[native] jumping to entry {entry:#x}, stack {stack:#x}");
-        eprintln!("[native] argv: {:?}", req.argv);
-        eprintln!("[native] env count: {}", req.env.len());
-        // Dump first 64 bytes of stack
-        let stack_slice = unsafe { core::slice::from_raw_parts(stack as *const u64, 8) };
-        eprintln!("[native] stack[0..8]: {:?}", stack_slice);
     }
-    let argc = req.argv.len();
     // Stack layout from build_stack: [argc][argv.., NULL][envp.., NULL][auxv]
     let argv_ptr = stack + 8;
     let envp_ptr = stack + 8 + (argc + 1) * 8;
