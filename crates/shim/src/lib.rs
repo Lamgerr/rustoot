@@ -1057,7 +1057,9 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut c_void {
         set_errno(libc::ENOSYS);
         return core::ptr::null_mut();
     }
-    (*real)(fd as c_int)
+    let dirp = (*real)(fd as c_int);
+    dbg(&format!("opendir fdopendir -> {dirp:p}"));
+    dirp
 }
 
 #[no_mangle]
@@ -1128,6 +1130,151 @@ unsafe fn script_interp(host: &str) -> Option<(String, Option<String>)> {
     }
     let opt = it.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     Some((interp, opt))
+}
+
+/// Minimal ELF PT_INTERP extraction (no_std, raw syscalls only).
+fn elf_interp(host_path: &str) -> Option<String> {
+    let head = read_head(host_path, 65536)?;
+    if head.len() < 52 || &head[0..4] != b"\x7fELF" {
+        return None;
+    }
+    let is64 = head[4] == 2;
+    let le = head[5] == 1;
+    if !le {
+        return None;
+    }
+    let rd16 = |o: usize| -> u16 { u16::from_le_bytes([head[o], head[o + 1]]) };
+    let rd32 = |o: usize| -> u32 { u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]) };
+    let rd64 = |o: usize| -> u64 {
+        u64::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3], head[o + 4], head[o + 5], head[o + 6], head[o + 7]])
+    };
+    let (phoff, phentsize, phnum): (usize, usize, usize) = if is64 {
+        (rd64(32) as usize, rd16(54) as usize, rd16(56) as usize)
+    } else {
+        (rd32(28) as usize, rd16(42) as usize, rd16(44) as usize)
+    };
+    if phoff == 0 || phentsize == 0 || phnum == 0 {
+        return None;
+    }
+    for i in 0..phnum {
+        let base = phoff + i * phentsize;
+        if base + phentsize > head.len() {
+            return None;
+        }
+        let ptype = rd32(base);
+        if ptype != 3 {
+            continue;
+        }
+        let (off, filesz) = if is64 {
+            (rd64(base + 8) as usize, rd64(base + 32) as usize)
+        } else {
+            (rd32(base + 4) as usize, rd32(base + 16) as usize)
+        };
+        if filesz == 0 || filesz > 4096 {
+            return None;
+        }
+        // pread the interp string.
+        let fd = raw_openat(host_path, libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; filesz];
+        let n = raw_syscall4(libc::SYS_pread64 as i64, fd as usize, buf.as_mut_ptr() as usize, filesz, off);
+        unsafe { libc::close(fd) };
+        if n <= 0 {
+            return None;
+        }
+        buf.truncate(n as usize);
+        let s = String::from_utf8_lossy(&buf).trim_end_matches('\0').to_string();
+        if s.starts_with('/') {
+            return Some(s);
+        }
+        return None;
+    }
+    None
+}
+
+/// Ensure <argv0_dir>/<basename> -> host_target symlink exists; return its path.
+fn ensure_argv0_link(guest_abs_path: &str, host_target: &str) -> String {
+    let base = guest_abs_path.rsplit('/').next().unwrap_or("prog");
+    let dir = env_get("RUSTOOT_ARGV0_DIR").unwrap_or_else(|| {
+        let root = rootfs();
+        match root.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/.argv0"),
+            None => "/tmp/.rustoot-argv0".to_string(),
+        }
+    });
+    let link = format!("{}/{base}", dir.trim_end_matches('/'));
+    if raw_access(&link, libc::F_OK) {
+        // Verify it points at our target; recreate if stale (best effort).
+        let cur = real_readlink_str(&link).unwrap_or_default();
+        if cur == host_target {
+            return link;
+        }
+    }
+    let _ = raw_syscall4(libc::SYS_mkdirat as i64, libc::AT_FDCWD as usize, dir.as_ptr() as usize, 0o755, 0);
+    let target_c = CString::new(host_target).unwrap_or_default();
+    let link_c = CString::new(link.clone()).unwrap_or_default();
+    let _ = raw_syscall4(libc::SYS_unlinkat as i64, libc::AT_FDCWD as usize, link_c.as_ptr() as usize, 0, 0);
+    let _ = raw_syscall4(libc::SYS_symlinkat as i64, target_c.as_ptr() as usize, libc::AT_FDCWD as usize, link_c.as_ptr() as usize, 0);
+    link
+}
+
+/// Exec a resolved guest binary honoring PT_INTERP: dynamic binaries
+/// go through their guest interpreter (host-resolved), static ones
+/// exec directly. Never returns on success.
+unsafe fn exec_program(
+    guest_abs_path: &str,
+    host_path: &str,
+    argv_owned: &[CString],
+    env_owned: &[CString],
+) -> c_int {
+    let make_ptrs = |v: &[CString]| -> Vec<*const c_char> {
+        v.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect()
+    };
+    match elf_interp(host_path) {
+        None => {
+            let prog = CString::new(host_path).unwrap_or_default();
+            let a = make_ptrs(argv_owned);
+            let e = make_ptrs(env_owned);
+            raw_syscall4(libc::SYS_execve as i64, prog.as_ptr() as usize, a.as_ptr() as usize, e.as_ptr() as usize, 0) as c_int
+        }
+        Some(interp_guest) => {
+            let interp_host = resolve_final_host(&to_host(&guest_abs(&interp_guest, libc::AT_FDCWD)));
+            let file_arg = ensure_argv0_link(guest_abs_path, host_path);
+            let mut argv2: Vec<CString> = Vec::new();
+            argv2.push(CString::new(interp_guest.clone()).unwrap());
+            argv2.push(CString::new(file_arg).unwrap());
+            for a in argv_owned.iter().skip(1) {
+                argv2.push(a.clone());
+            }
+            // Ensure LD_LIBRARY_PATH covers guest lib dirs (host paths)
+            // when the caller envp lacks it (ash execs inherit ours).
+            let mut env2: Vec<CString> = env_owned.to_vec();
+            if !env2.iter().any(|e| e.to_string_lossy().starts_with("LD_LIBRARY_PATH=")) {
+                let root = rootfs().to_string();
+                let interp_dir = interp_host.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+                let dirs = [
+                    interp_dir,
+                    format!("{root}/lib"),
+                    format!("{root}/usr/lib"),
+                    format!("{root}/lib/aarch64-linux-gnu"),
+                    format!("{root}/usr/lib/aarch64-linux-gnu"),
+                    format!("{root}/lib/aarch64-linux-musl"),
+                    format!("{root}/usr/lib/aarch64-linux-musl"),
+                    format!("{root}/lib/x86_64-linux-gnu"),
+                    format!("{root}/usr/lib/x86_64-linux-gnu"),
+                    format!("{root}/lib64"),
+                ];
+                env2.push(CString::new(format!("LD_LIBRARY_PATH={}", dirs.join(":"))).unwrap());
+            }
+            let prog = CString::new(interp_host).unwrap_or_default();
+            let a = make_ptrs(&argv2);
+            let e = make_ptrs(&env2);
+            dbg(&format!("exec_program via interp {guest_abs_path}"));
+            raw_syscall4(libc::SYS_execve as i64, prog.as_ptr() as usize, a.as_ptr() as usize, e.as_ptr() as usize, 0) as c_int
+        }
+    }
 }
 
 unsafe fn execve_translated(
@@ -1214,18 +1361,12 @@ unsafe fn execve_translated(
         for a in argv_owned.iter().skip(1) {
             new_argv.push(a.clone());
         }
-        let argv_ptrs: Vec<*const c_char> = new_argv.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
-        let env_ptrs: Vec<*const c_char> = env_owned.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
-        return raw_syscall4(libc::SYS_execve as i64, CString::new(resolve_final_host(&interp_bin.2)).unwrap().as_ptr() as usize, argv_ptrs.as_ptr() as usize, env_ptrs.as_ptr() as usize, 0) as c_int;
+        let interp_host_resolved = resolve_final_host(&interp_bin.2);
+        return exec_program(&guest_abs(&final_interp_guest, libc::AT_FDCWD), &interp_host_resolved, &new_argv, &env_owned);
     }
 
-    // Regular binary: exec the host path. argv/envp owned copies keep
-    // pointers valid for the call (execve does not return on success).
-    let prog_c = CString::new(host_path).unwrap();
     let _ = root;
-    let argv_ptrs: Vec<*const c_char> = argv_owned.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
-    let env_ptrs: Vec<*const c_char> = env_owned.iter().map(|c| c.as_ptr()).chain(core::iter::once(core::ptr::null())).collect();
-    raw_syscall4(libc::SYS_execve as i64, prog_c.as_ptr() as usize, argv_ptrs.as_ptr() as usize, env_ptrs.as_ptr() as usize, 0) as c_int
+    exec_program(&guest_abs_path, &host_path, &argv_owned, &env_owned)
 }
 
 /// For script interpreters: (guest argv0 name, optional arg, host path).
