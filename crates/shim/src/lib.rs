@@ -523,7 +523,8 @@ extern "C" fn sigsys_handler(
         };
         let ctx = &mut *(uc as *mut libc::ucontext_t);
         ctx.uc_mcontext.regs[0] = fake as u64;
-        ctx.uc_mcontext.regs[32] += 4; // skip the `svc` instruction
+        // Skip the trapping instruction (svc on aarch64, syscall on x86_64).
+        ctx.uc_mcontext.pc += if cfg!(target_arch = "x86_64") { 2 } else { 4 };
     }
 }
 
