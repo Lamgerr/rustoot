@@ -343,6 +343,15 @@ pub static mut EXPORT_DL_DEBUG: RDebug = RDebug {
 };
 pub static mut EXPORT_LIBC_STACK_END: *mut std::ffi::c_void = core::ptr::null_mut();
 
+// glibc 2.34+ reads _rtld_global._dl_ns[0]._ns_loaded in
+// __libc_start_main to call _dl_init(). We are the rtld, so hand libc
+// a zeroed structure whose first word points at our fake main link_map;
+// l_info[] then reads as NULL and the already-run init arrays are skipped.
+#[repr(C, align(16))]
+pub struct FakeRtldGlobal([usize; 512]);
+pub static mut FAKE_RTLD_GLOBAL: FakeRtldGlobal = FakeRtldGlobal([0; 512]);
+pub static mut FAKE_RTLD_GLOBAL_RO: FakeRtldGlobal = FakeRtldGlobal([0; 512]);
+
 pub unsafe extern "C" fn stub_relocate_object(_obj: *mut std::ffi::c_void) -> u32 {
     0 // already relocated by our loader
 }
@@ -513,6 +522,8 @@ fn provider_symbols() -> HashMap<String, usize> {
     add("_dl_pagesize", core::ptr::addr_of!(EXPORT_DL_PAGESIZE) as usize);
     add("_dl_tls_generation", core::ptr::addr_of!(EXPORT_TLS_GENERATION) as usize);
     add("_dl_debug", core::ptr::addr_of!(EXPORT_DL_DEBUG) as usize);
+    add("_rtld_global", core::ptr::addr_of!(FAKE_RTLD_GLOBAL) as usize);
+    add("_rtld_global_ro", core::ptr::addr_of!(FAKE_RTLD_GLOBAL_RO) as usize);
     m
 }
 
@@ -526,6 +537,7 @@ struct Resolved {
     st_value: usize, // raw st_value from symbol table
     size: u64,
     obj_idx: usize,
+    is_ifunc: bool,
 }
 
 fn align_up(x: usize, a: usize) -> usize {
@@ -584,43 +596,37 @@ fn init_array_entry(bias: usize, raw: usize) -> usize {
 }
 
 unsafe fn jump_to(entry: usize, sp: usize, argc: i32, argv: usize, envp: usize) -> ! {
-    // aarch64 _start ABI: x0=argc, x1=argv, x2=envp, sp=stack top.
-    // Every named operand is referenced in the template so the
-    // compiler keeps them live and places them exactly.
+    // Process-entry ABI: the stack holds argc/argv/envp; the register
+    // carries rtld_fini (x0 on aarch64, rdx on x86_64). glibc's _start
+    // saves it and later calls it from exit(), so it must be our fini
+    // stub - not argc/argv (the previous values made exit() jump into
+    // the initial stack).
+    let _ = (argc, argv, envp);
     #[cfg(target_arch = "aarch64")]
     core::arch::asm!(
         "mov sp, {sp_reg}",
-        "mov x0, {argc_reg}",
-        "mov x1, {argv_reg}",
-        "mov x2, {envp_reg}",
+        "mov x0, {fini_reg}",
         "mov x30, #0",
         "br {entry}",
         sp_reg = in(reg) sp,
-        argc_reg = in(reg) argc as usize,
-        argv_reg = in(reg) argv,
-        envp_reg = in(reg) envp,
+        fini_reg = in(reg) stub_dl_fini as usize,
         entry = in(reg) entry,
         options(noreturn)
     );
-    // x86_64 SysV _start ABI: rdi=argc, rsi=argv, rdx=envp.
     #[cfg(target_arch = "x86_64")]
     core::arch::asm!(
         "mov rsp, {sp_reg}",
-        "mov rdi, {argc_reg}",
-        "mov rsi, {argv_reg}",
-        "mov rdx, {envp_reg}",
+        "mov rdx, {fini_reg}",
         "xor rbp, rbp",
         "jmp {entry}",
         sp_reg = in(reg) sp,
-        argc_reg = in(reg) argc as usize,
-        argv_reg = in(reg) argv,
-        envp_reg = in(reg) envp,
+        fini_reg = in(reg) stub_dl_fini as usize,
         entry = in(reg) entry,
         options(noreturn)
     );
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        let _ = (entry, sp, argc, argv, envp);
+        let _ = (entry, sp);
         unreachable!()
     }
 }
@@ -964,18 +970,34 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
     let resolve_name = |name: &str, objects: &[Obj]| -> Option<Resolved> {
         if let Some(addr) = provider.get(name) {
-            return Some(Resolved { addr: *addr, st_value: 0, size: 0, obj_idx: usize::MAX });
+            return Some(Resolved {
+                addr: *addr,
+                st_value: 0,
+                size: 0,
+                obj_idx: usize::MAX,
+                is_ifunc: false,
+            });
         }
         let (oi, si, size) = *index.get(name)?;
         let o = &objects[oi];
         let elf = o.parse().ok()?;
         let sym = elf.dynsyms.iter().nth(si)?;
         let addr = o.bias.wrapping_add(sym.st_value as usize);
-        Some(Resolved { addr, st_value: sym.st_value as usize, size, obj_idx: oi })
+        Some(Resolved {
+            addr,
+            st_value: sym.st_value as usize,
+            size,
+            obj_idx: oi,
+            is_ifunc: (sym.st_info & 0xf) == 10,
+        })
     };
 
     // ---- relocations (dependencies first: reverse scope order) ----------
     if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] symbol index done"); }
+    // IFUNC/IRELATIVE resolvers must run after every normal relocation
+    // (they read relocated CPU-feature globals). Collect them and run
+    // the resolvers once all objects' relocation loops are done.
+    let mut deferred_ifunc: Vec<(usize, usize, i64, u32)> = Vec::new();
     // TLS must be set up numerically before TPREL relocs; TP register
     // is set before init calls below.
     for oi in (0..objects.len()).rev() {
@@ -1050,6 +1072,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                             st_value: sym.st_value as usize,
                             size: sym.st_size as u64,
                             obj_idx: oi,
+                            is_ifunc: (sym.st_info & 0xf) == 10,
                         })
                     } else {
                         None
@@ -1060,15 +1083,18 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
             } else {
                 None
             };
-            let resolved: Option<Resolved> = own_defined
-                .clone()
-                .or_else(|| {
+            let force_provider = matches!(sym_name, "_rtld_global" | "_rtld_global_ro");
+            let resolved: Option<Resolved> = if force_provider {
+                resolve_name(sym_name, &objects)
+            } else {
+                own_defined.clone().or_else(|| {
                     if sym_name.is_empty() {
                         None
                     } else {
                         resolve_name(sym_name, &objects)
                     }
-                });
+                })
+            };
             let put64 = |target: usize, val: u64| unsafe {
                 *(target as *mut u64) = val;
             };
@@ -1081,11 +1107,19 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                 }
                 rt::GLOB_DAT | rt::JUMP_SLOT => {
                     let v = resolved.as_ref().map(|r| r.addr).unwrap_or(0);
-                    put64(target, v as u64);
+                    if resolved.as_ref().map(|r| r.is_ifunc).unwrap_or(false) {
+                        deferred_ifunc.push((target, v, 0, r_type));
+                    } else {
+                        put64(target, v as u64);
+                    }
                 }
                 rt::ABS64 => {
                     let v = resolved.as_ref().map(|r| r.addr).unwrap_or(0);
-                    put64(target, (v as i64).wrapping_add(addend) as u64);
+                    if resolved.as_ref().map(|r| r.is_ifunc).unwrap_or(false) {
+                        deferred_ifunc.push((target, v, addend, r_type));
+                    } else {
+                        put64(target, (v as i64).wrapping_add(addend) as u64);
+                    }
                 }
                 rt::COPY => {
                     if let Some(r) = &resolved {
@@ -1103,10 +1137,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                 }
                 rt::IRELATIVE => {
                     let resolver = bias.wrapping_add(addend as usize);
-                    let fun: unsafe extern "C" fn() -> usize =
-                        unsafe { core::mem::transmute(resolver) };
-                    let v = unsafe { fun() };
-                    put64(target, v as u64);
+                    deferred_ifunc.push((target, resolver, 0, r_type));
                 }
                 rt::TLS_TPREL64 => {
                     let v = match &resolved {
@@ -1161,6 +1192,29 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         }
     }
 
+    if !deferred_ifunc.is_empty() {
+        let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) } as u64;
+        let hwcap2 = unsafe { libc::getauxval(libc::AT_HWCAP2) } as u64;
+        let mut cache: HashMap<usize, usize> = HashMap::new();
+        for (target, resolver, addend, _r_type) in deferred_ifunc {
+            let impl_addr = match cache.get(&resolver) {
+                Some(v) => *v,
+                None => {
+                    let fun: unsafe extern "C" fn(u64, *const u64) -> usize =
+                        unsafe { core::mem::transmute(resolver) };
+                    let v = unsafe { fun(hwcap, &hwcap2) };
+                    cache.insert(resolver, v);
+                    v
+                }
+            };
+            let val = (impl_addr as i64).wrapping_add(addend);
+            unsafe { *(target as *mut u64) = val as u64 };
+        }
+        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
+            eprintln!("[native] resolved {} IFUNC resolvers", cache.len());
+        }
+    }
+
     // ---- globals for _dl stubs -------------------------------------------
     if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] relocations done"); }
     unsafe {
@@ -1173,6 +1227,10 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
             let lm = Box::leak(Box::new([0u8; 512]));
             let lm_addr = lm.as_mut_ptr() as usize;
             *(lm_addr as *mut usize) = o.bias;
+            if o.is_main {
+                FAKE_RTLD_GLOBAL.0[0] = lm_addr; // _dl_ns[0]._ns_loaded
+                FAKE_RTLD_GLOBAL.0[1] = 1; // _dl_ns[0]._ns_nloaded
+            }
             let name_c = CString::new(o.guest_path.clone()).unwrap_or_default();
             let name_ptr = name_c.into_raw();
             *((lm_addr + 8) as *mut *const std::ffi::c_char) = name_ptr;
@@ -1201,7 +1259,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                     if dynent.d_tag == 26 {
                         // DT_FINI_ARRAY
                         let arr = o.bias.wrapping_add(dynent.d_val as usize);
-                        let sz_dyn = d.dyns.iter().find(|x| x.d_tag == 27);
+                        let sz_dyn = d.dyns.iter().find(|x| x.d_tag == 28);
                         let sz = sz_dyn.map(|x| x.d_val as usize).unwrap_or(0);
                         let mut off = 0usize;
                         while off + 8 <= sz {
@@ -1213,9 +1271,9 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                             finis.push(init_array_entry(o.bias, raw));
                         }
                     }
-                    if dynent.d_tag == 9 {
+                    if dynent.d_tag == 13 {
                         // DT_FINI
-                        finis.push(o.bias.wrapping_add(dynent.d_val as usize));
+                        finis.push(init_array_entry(o.bias, dynent.d_val as usize));
                     }
                 }
             }
@@ -1339,6 +1397,26 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     // Stack layout from build_stack: [argc][argv.., NULL][envp.., NULL][auxv]
     let argv_ptr = stack + 8;
     let envp_ptr = stack + 8 + (argc + 1) * 8;
+    // ld.so normally initializes libc's __environ before entering _start;
+    // we are the rtld, so do it here. Some glibc builds leave it at its
+    // BSS value until getenv() runs.
+    unsafe {
+        for o in objects.iter() {
+            if let Ok(elf) = o.parse() {
+                for sym in elf.dynsyms.iter() {
+                    if sym.st_shndx != 0
+                        && elf.dynstrtab.get_at(sym.st_name) == Some("__environ")
+                    {
+                        let addr = o.bias.wrapping_add(sym.st_value as usize);
+                        *(addr as *mut usize) = envp_ptr;
+                        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
+                            eprintln!("[native] __environ={envp_ptr:#x} at {addr:#x}");
+                        }
+                    }
+                }
+            }
+        }
+    }
     unsafe { jump_to(entry, stack, argc as i32, argv_ptr, envp_ptr) }
     Ok(())
 }

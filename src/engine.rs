@@ -303,6 +303,32 @@ fn sup_log_dec(prefix: &str, v: i64) {
     }
 }
 
+fn sup_log_hex(prefix: &str, v: u64) {
+    let mut buf = [0u8; 128];
+    let mut n = 0usize;
+    for b in prefix.bytes() {
+        buf[n] = b;
+        n += 1;
+    }
+    buf[n] = b'0';
+    buf[n + 1] = b'x';
+    n += 2;
+    let mut started = false;
+    for i in (0..16).rev() {
+        let d = ((v >> (i * 4)) & 0xf) as u8;
+        if d != 0 || started || i == 0 {
+            buf[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+            n += 1;
+            started = true;
+        }
+    }
+    buf[n] = b'\n';
+    n += 1;
+    unsafe {
+        libc::write(2, buf.as_ptr() as *const libc::c_void, n);
+    }
+}
+
 /// Supervisor wait loop (traced mode: waitpid(-1) so grandchildren
 /// created by the guest are traced too - their startup traps need
 /// the same skipping, e.g. bash pipelines exec'ing glibc helpers).
@@ -334,11 +360,11 @@ fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     const NR_CLONE: i64 = 220;
     #[cfg(target_arch = "aarch64")]
-    let (nr_i, ret_i, pc_i) = (8usize, 0usize, 32usize);
+    let (nr_i, ret_i, pc_i, sp_i) = (8usize, 0usize, 32usize, 31usize);
     #[cfg(target_arch = "x86_64")]
-    let (nr_i, ret_i, pc_i) = (15usize, 10usize, 16usize);
+    let (nr_i, ret_i, pc_i, sp_i) = (15usize, 10usize, 16usize, 19usize);
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let (nr_i, ret_i, pc_i) = (8usize, 0usize, 32usize);
+    let (nr_i, ret_i, pc_i, sp_i) = (8usize, 0usize, 32usize, 31usize);
 
     let mut options_done = false;
     let mut stop_pending: Option<(i32, i32)> = None;
@@ -544,6 +570,39 @@ fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
                 cont(pid, sig);
             }
             continue;
+        }
+        if sig == libc::SIGSEGV
+            && (debug || std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some())
+        {
+            #[repr(C)]
+            struct Regs {
+                v: [u64; 34],
+            }
+            let mut regs = Regs { v: [0; 34] };
+            let mut iov = libc::iovec {
+                iov_base: &mut regs as *mut Regs as *mut c_void,
+                iov_len: core::mem::size_of::<Regs>(),
+            };
+            if unsafe {
+                libc::ptrace(
+                    libc::PTRACE_GETREGSET,
+                    pid,
+                    1usize as *mut c_void,
+                    &mut iov as *mut libc::iovec as *mut c_void,
+                )
+            } == 0
+            {
+                sup_log_hex("[trace] SIGSEGV pc=", regs.v[pc_i]);
+                sup_log_hex("[trace] SIGSEGV sp=", regs.v[sp_i]);
+                #[cfg(target_arch = "aarch64")]
+                sup_log_hex("[trace] SIGSEGV lr=", regs.v[30]);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    sup_log_hex("[trace] SIGSEGV rbp=", regs.v[4]);
+                    sup_log_hex("[trace] SIGSEGV r15=", regs.v[0]);
+                    sup_log_hex("[trace] SIGSEGV r12=", regs.v[3]);
+                }
+            }
         }
         stop_pending = None;
         cont(pid, sig);
