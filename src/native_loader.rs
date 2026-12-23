@@ -1186,7 +1186,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                         .unwrap_or(0);
                     let mut off = 0usize;
                     while off + 8 <= sz {
-                        let f = unsafe { *((arr + off) as *const u64) } as usize;
+                        let f = bias.wrapping_add(unsafe { *((arr + off) as *const u64) });
                         if f != 0 && f != u64::MAX as usize {
                             if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
                                 eprintln!("[native] init DT_INIT_ARRAY obj={oi} off={off} addr={f:#x}");
