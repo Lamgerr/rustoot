@@ -359,17 +359,20 @@ core::arch::global_asm!(
     ".global rustoot_run_guest",
     ".type rustoot_run_guest, %function",
     "rustoot_run_guest:",
-    "sub sp, sp, #48",
+    "sub sp, sp, #64",
     "str x22, [sp, #0]",
     "str x23, [sp, #8]",
     "str x21, [sp, #16]",
     "str x19, [sp, #24]",
     "str x20, [sp, #32]",
+    "str x5, [sp, #40]",
     "mov x22, x3",
     "mov x23, x4",
     "mov x21, x2",
     "mov x19, x0",
     "mov x20, x1",
+    "ldr x5, [sp, #40]",
+    "msr tpidr_el0, x5",
     "1:",
     "cbz x20, 2f",
     "ldr x24, [x19], #8",
@@ -382,7 +385,7 @@ core::arch::global_asm!(
     "ldr x22, [sp, #0]",
     "ldr x23, [sp, #8]",
     "ldr x21, [sp, #16]",
-    "add sp, sp, #48",
+    "add sp, sp, #64",
     "mov sp, x22",
     "mov x0, x23",
     "mov x30, #0",
@@ -710,19 +713,6 @@ fn init_array_entry(bias: usize, raw: usize) -> usize {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-fn get_tp() -> usize {
-    unsafe { rustoot_get_tp() }
-}
-#[cfg(not(target_arch = "aarch64"))]
-fn get_tp() -> usize {
-    0
-}
-
-#[cfg(target_arch = "aarch64")]
-extern "C" {
-    fn rustoot_get_tp() -> usize;
-}
 /// Custom-linker entry. Runs in the forked guest child (before any
 /// guest code executes). On success this diverges into the guest
 /// `_start`. On pre-jump errors returns Err(String) and the caller
@@ -928,16 +918,11 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         total_tls = used;
     }
     let total_tls_padded = align_up(total_tls, 4096);
-    // On aarch64 the loader must keep the inherited tpidr_el0: msr
-    // tpidr_el0 is blocked on some Android kernels.  Do not remap that
-    // address yet - the loader still needs its own TLS for HashMap, Vec
-    // and debug output.  Compute the addresses now; materialize the
-    // blocks only after every host-side step is finished.
-    let inherited_tp: Option<usize> = if cfg!(target_arch = "aarch64") {
-        Some(get_tp())
-    } else {
-        None
-    };
+    // Always use a fresh TLS region.  Reusing the inherited Bionic TP
+    // would overlay glibc's TCB/static blocks on the Android TLS area
+    // (and the main-thread stack); the loader only switches TP in the
+    // trampoline, after all host-side work is done.
+    let inherited_tp: Option<usize> = None;
     let tls_fixed_addr = inherited_tp
         .map(|itp| page_down(itp.wrapping_sub(pre_tcb_padded)));
     let tls_region_len = match (tls_fixed_addr, inherited_tp) {
