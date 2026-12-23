@@ -48,6 +48,15 @@ jobs:
               cp -L "$dep" "$ROOT$dep"
             done
           done
+          # ldd does not always print the interpreter path on arm64;
+          # copy it explicitly so the loader can find PT_INTERP.
+          for ld in /lib/ld-linux-aarch64.so.1 /lib64/ld-linux-aarch64.so.1 /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1; do
+            if [ -e "$ld" ]; then
+              mkdir -p "$ROOT$(dirname "$ld")"
+              cp -L "$ld" "$ROOT$ld"
+              chmod 755 "$ROOT$ld"
+            fi
+          done
           printf 'root:x:0:0:root:/root:/bin/sh\n' > "$ROOT/etc/passwd"
           printf 'root:x:0:\n' > "$ROOT/etc/group"
           printf 'nameserver 127.0.0.1\n' > "$ROOT/etc/resolv.conf"
