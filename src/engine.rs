@@ -449,7 +449,6 @@ fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
                     // stack_size(48) tls(56) ... (u64 words)
                     let base = regs.v[0];
                     let mut words = [0u64; 9];
-                    let mut ok = true;
                     for i in 0..9usize {
                         let v = unsafe {
                             libc::ptrace(
@@ -523,7 +522,6 @@ fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
                         )
                     } == 0;
                 }
-                let _ = &mut ok;
             }
             stop_pending = None;
             if handled {
