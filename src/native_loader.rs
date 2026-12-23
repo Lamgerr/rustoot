@@ -1124,6 +1124,9 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                     // DT_INIT
                     let f = bias.wrapping_add(dynent.d_val as usize);
                     if f != 0 {
+                        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
+                            eprintln!("[native] init DT_INIT obj={oi} addr={f:#x}");
+                        }
                         let fun: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
                         unsafe { fun() };
                     }
@@ -1141,6 +1144,9 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                     while off + 8 <= sz {
                         let f = unsafe { *((arr + off) as *const u64) } as usize;
                         if f != 0 && f != u64::MAX as usize {
+                            if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
+                                eprintln!("[native] init DT_INIT_ARRAY obj={oi} off={off} addr={f:#x}");
+                            }
                             let fun: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
                             unsafe { fun() };
                         }
