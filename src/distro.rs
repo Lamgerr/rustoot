@@ -7,7 +7,7 @@
 
 use crate::error::RustootError;
 use anyhow::{Context, Result};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -74,13 +74,13 @@ pub fn registry() -> Vec<DistroSpec> {
             name: "debian",
             display_name: "Debian",
             version: "bookworm (12) amd64",
-            archive_url: "https://cloud.debian.org/images/archive/bookworm/latest/amd64/debian-bookworm-amd64.tar.xz",
-            checksums_url: Some("https://cloud.debian.org/images/archive/bookworm/latest/amd64/SHA256SUMS"),
+            archive_url: "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-amd64.tar.xz",
+            checksums_url: Some("https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS"),
             require_checksum: true,
             kind: ArchiveKind::TarXz,
-            approx_extracted_bytes: 900 * MB,
+            approx_extracted_bytes: 1200 * MB,
             shell_candidates: &["/bin/bash", "/bin/sh"],
-            notes: "Official Debian cloud rootfs (tar.xz).",
+            notes: "Official Debian cloud nocloud image (tar.xz, SHA512SUMS).",
         });
         v.push(DistroSpec {
             name: "ubuntu",
@@ -112,13 +112,13 @@ pub fn registry() -> Vec<DistroSpec> {
             name: "debian",
             display_name: "Debian",
             version: "bookworm (12) arm64",
-            archive_url: "https://cloud.debian.org/images/archive/bookworm/latest/arm64/debian-bookworm-arm64.tar.xz",
-            checksums_url: Some("https://cloud.debian.org/images/archive/bookworm/latest/arm64/SHA256SUMS"),
+            archive_url: "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-arm64.tar.xz",
+            checksums_url: Some("https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS"),
             require_checksum: true,
             kind: ArchiveKind::TarXz,
-            approx_extracted_bytes: 900 * MB,
+            approx_extracted_bytes: 1200 * MB,
             shell_candidates: &["/bin/bash", "/bin/sh"],
-            notes: "Official Debian cloud rootfs (tar.xz).",
+            notes: "Official Debian cloud nocloud image (tar.xz, SHA512SUMS).",
         });
         v.push(DistroSpec {
             name: "ubuntu",
@@ -296,11 +296,11 @@ pub fn fetch_expected_sha256(
         if let (Some(hash), Some(fname)) = (parts.next(), parts.next()) {
             let fname = fname.trim_start_matches('*');
             if fname == filename || fname.ends_with(&format!("/{filename}")) {
-                if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                if (hash.len() == 64 || hash.len() == 128) && hash.chars().all(|c| c.is_ascii_hexdigit()) {
                     return Ok(Some(hash.to_lowercase()));
                 }
             }
-        } else if line.len() == 64 && line.chars().all(|c| c.is_ascii_hexdigit()) {
+        } else if (line.len() == 64 || line.len() == 128) && line.chars().all(|c| c.is_ascii_hexdigit()) {
             // Bare single-hash file (Alpine .sha256 sidecar).
             return Ok(Some(line.to_lowercase()));
         }
@@ -310,6 +310,39 @@ pub fn fetch_expected_sha256(
 
 pub fn verify_sha256(path: &Path, expected: &str) -> Result<(), RustootError> {
     let actual = sha256_file(path).map_err(RustootError::Anyhow)?;
+    if actual.eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        Err(RustootError::ChecksumMismatch {
+            file: path.display().to_string(),
+            expected: expected.to_string(),
+            actual,
+        })
+    }
+}
+
+pub fn sha512_file(path: &Path) -> Result<String> {
+    let mut f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hasher = Sha512::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Verify by expected-hash length: 64 = SHA-256, 128 = SHA-512
+/// (Debian cloud publishes SHA512SUMS).
+pub fn verify_hash(path: &Path, expected: &str) -> Result<(), RustootError> {
+    let actual = if expected.len() == 128 {
+        sha512_file(path).map_err(RustootError::Anyhow)?
+    } else {
+        sha256_file(path).map_err(RustootError::Anyhow)?
+    };
     if actual.eq_ignore_ascii_case(expected) {
         Ok(())
     } else {

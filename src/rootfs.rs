@@ -201,6 +201,22 @@ fn remove_if_symlink(path: &Path) {
 /// Write the minimal files every supported distro needs to boot a shell:
 /// DNS resolver config, hosts table, root passwd/group entries, and the
 /// standard mount-point directories. Existing distro-provided files win.
+fn path_is_symlink(p: &Path) -> bool {
+    std::fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Write a regular file, replacing any symlink at the path first.
+/// (Cloud images ship /etc/resolv.conf as a symlink; writing through
+/// it would follow the guest-absolute target on the HOST.)
+fn write_regular(path: &Path, content: &str) -> Result<()> {
+    if path_is_symlink(path) {
+        std::fs::remove_file(path)?;
+    }
+    std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))
+}
+
 pub fn seed_rootfs(rootfs: &Path) -> Result<Vec<String>> {
     let mut actions: Vec<String> = Vec::new();
     for d in ["dev", "proc", "sys", "tmp", "run", "root", "mnt", "media"] {
@@ -217,6 +233,9 @@ pub fn seed_rootfs(rootfs: &Path) -> Result<Vec<String>> {
     }
 
     let resolv = rootfs.join("etc/resolv.conf");
+    if path_is_symlink(&resolv) {
+        let _ = std::fs::remove_file(&resolv);
+    }
     if !resolv.exists() {
         let host_resolv = std::env::var("PREFIX")
             .map(|p| Path::new(&p).join("etc/resolv.conf"))
@@ -236,16 +255,19 @@ pub fn seed_rootfs(rootfs: &Path) -> Result<Vec<String>> {
         if let Some(parent) = resolv.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&resolv, content)?;
+        write_regular(&resolv, &content)?;
         actions.push("wrote /etc/resolv.conf".into());
     }
 
     let hosts = rootfs.join("etc/hosts");
+    if path_is_symlink(&hosts) {
+        let _ = std::fs::remove_file(&hosts);
+    }
     if !hosts.exists() {
         if let Some(parent) = hosts.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(
+        write_regular(
             &hosts,
             "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n127.0.1.1 rustoot\n",
         )?;
@@ -265,6 +287,9 @@ fn seed_passwd(rootfs: &Path, actions: &mut Vec<String>) -> Result<()> {
     if let Some(parent) = passwd.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    if path_is_symlink(&passwd) {
+        let _ = std::fs::remove_file(&passwd);
+    }
     let mut text = if passwd.exists() {
         std::fs::read_to_string(&passwd).unwrap_or_default()
     } else {
@@ -276,16 +301,18 @@ fn seed_passwd(rootfs: &Path, actions: &mut Vec<String>) -> Result<()> {
         text.push_str("root:x:0:0:root:/root:/bin/sh\n");
         actions.push("seeded /etc/passwd root entry".into());
     }
-    if passwd.exists() {
-        std::fs::write(&passwd, text)?;
-    } else {
-        std::fs::write(&passwd, text)?;
+    let passwd_existed = passwd.exists();
+    write_regular(&passwd, &text)?;
+    if !passwd_existed {
         actions.push("created /etc/passwd".into());
     }
 
     let group = rootfs.join("etc/group");
     if let Some(parent) = group.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+    if path_is_symlink(&group) {
+        let _ = std::fs::remove_file(&group);
     }
     let gtext = if group.exists() {
         std::fs::read_to_string(&group).unwrap_or_default()
@@ -295,7 +322,7 @@ fn seed_passwd(rootfs: &Path, actions: &mut Vec<String>) -> Result<()> {
     if !gtext.lines().any(|l| l.starts_with("root:")) {
         let mut g = gtext;
         g.push_str("root:x:0:\n");
-        std::fs::write(&group, g)?;
+        write_regular(&group, &g)?;
         actions.push("seeded /etc/group root entry".into());
     }
     Ok(())

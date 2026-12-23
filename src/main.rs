@@ -277,27 +277,22 @@ fn ensure_registry_archive(
 
     match distro::fetch_expected_sha256(spec, &filename) {
         Ok(Some(expected)) => {
-            let actual = distro::sha256_file(cache_path)?;
-            if !actual.eq_ignore_ascii_case(&expected) {
+            if distro::verify_hash(cache_path, &expected).is_err() {
+                let actual = distro::sha256_file(cache_path).unwrap_or_default();
                 if downloaded {
                     anyhow::bail!(
-                        "SHA-256 mismatch for {}: expected {expected}, got {actual} (tampered or corrupted download)",
+                        "checksum mismatch for {} (expected {expected}, sha256 {actual}; tampered or corrupted download)",
                         cache_path.display()
                     );
                 }
                 eprintln!("rustoot: cached archive checksum mismatch; re-downloading ...");
                 let _ = std::fs::remove_file(cache_path);
                 distro::download(spec.archive_url, cache_path, false)?;
-                let actual2 = distro::sha256_file(cache_path)?;
-                if !actual2.eq_ignore_ascii_case(&expected) {
-                    anyhow::bail!(
-                        "SHA-256 mismatch after re-download: expected {expected}, got {actual2}"
-                    );
-                }
-                Ok(Some(actual2))
-            } else {
-                Ok(Some(actual))
+                distro::verify_hash(cache_path, &expected).map_err(|e| {
+                    anyhow::anyhow!("checksum mismatch after re-download: {e}")
+                })?;
             }
+            Ok(distro::sha256_file(cache_path).ok())
         }
         Ok(None) => {
             if spec.require_checksum {
