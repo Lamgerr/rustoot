@@ -542,11 +542,11 @@ unsafe fn jump_to(entry: usize, sp: usize, argc: i32, argv: usize, envp: usize) 
         "mov sp, {sp_reg}",
         "mov x30, #0",
         "br {entry}",
-        in("x3") sp,
-        in("entry") entry,
-        in("x0") argc,
-        in("x1") argv,
-        in("x2") envp,
+        sp_reg = in(reg) sp,
+        entry = in(reg) entry,
+        argc = in(reg) argc as usize,
+        argv = in(reg) argv,
+        envp = in(reg) envp,
         options(noreturn)
     );
     #[cfg(target_arch = "x86_64")]
@@ -554,11 +554,11 @@ unsafe fn jump_to(entry: usize, sp: usize, argc: i32, argv: usize, envp: usize) 
         "mov rsp, {sp_reg}",
         "xor rbp, rbp",
         "jmp {entry}",
-        in("rax") sp,
-        in("entry") entry,
-        in("rdi") argc,
-        in("rsi") argv,
-        in("rdx") envp,
+        sp_reg = in(reg) sp,
+        entry = in(reg) entry,
+        argc = in(reg) argc as usize,
+        argv = in(reg) argv,
+        envp = in(reg) envp,
         options(noreturn)
     );
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
