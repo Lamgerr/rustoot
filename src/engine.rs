@@ -593,6 +593,7 @@ pub async fn spawn_supervised(
     env: &[(String, String)],
     cwd_host: &Path,
     seccomp: &SeccompProfileName,
+    native: Option<crate::native_loader::NativeRequest>,
 ) -> Result<i32> {
     use std::ffi::CString;
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -683,11 +684,14 @@ pub async fn spawn_supervised(
             .collect();
 
         // Pipes: sync (guest -> supervisor traced byte),
-        // result (supervisor -> us guest exit code).
+        // result (supervisor -> us guest exit code),
+        // err (guest -> supervisor native-loader failure marker).
         let mut sync_fds = [0i32; 2];
         let mut res_fds = [0i32; 2];
+        let mut err_fds = [0i32; 2];
         if unsafe { libc::pipe2(sync_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0
             || unsafe { libc::pipe2(res_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0
+            || unsafe { libc::pipe2(err_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0
         {
             return 1;
         }
@@ -698,75 +702,109 @@ pub async fn spawn_supervised(
         if sup == 0 {
             // ---- supervisor process (single-threaded from here) ----
             sup_install_handlers();
-            let guest = unsafe { libc::fork() };
-            if guest == 0 {
-                // ---- guest child: raw syscalls only until exec ----
-                let tr = unsafe {
-                    libc::ptrace(
-                        libc::PTRACE_TRACEME,
-                        0,
-                        core::ptr::null_mut::<c_void>(),
-                        core::ptr::null_mut::<c_void>(),
-                    )
-                };
-                let byte: u8 = if tr == 0 { b'T' } else { b'F' };
-                unsafe {
-                    libc::write(sync_fds[1], &byte as *const u8 as *const c_void, 1);
-                    libc::close(sync_fds[1]);
-                    libc::close(sync_fds[0]);
-                    libc::close(res_fds[0]);
-                    libc::close(res_fds[1]);
-                    libc::chdir(cwd_c.as_ptr());
-                }
-                // Guests expect default SIGPIPE (Rust ignores it
-                // process-wide; dispositions survive fork, and only
-                // *caught* handlers reset on exec - ignored persists).
-                unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
-                if let Some(prog) = &seccomp_prog {
-                    let r = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-                    if r != 0 {
-                        if strict {
-                            sup_write("rustoot: seccomp strict: PR_SET_NO_NEW_PRIVS failed\n");
-                            unsafe { libc::_exit(125) };
-                        }
-                        sup_write("rustoot: warning: PR_SET_NO_NEW_PRIVS failed; seccomp not applied\n");
-                    } else if let Err(e) = seccompiler::apply_filter(prog) {
-                        if strict {
-                            let mut buf = String::from("rustoot: seccomp strict install failed: ");
+            let mut attempt_native = native.is_some();
+            let code = loop {
+                let guest = unsafe { libc::fork() };
+                if guest == 0 {
+                    // ---- guest child: raw syscalls only until exec ----
+                    let tr = unsafe {
+                        libc::ptrace(
+                            libc::PTRACE_TRACEME,
+                            0,
+                            core::ptr::null_mut::<c_void>(),
+                            core::ptr::null_mut::<c_void>(),
+                        )
+                    };
+                    let byte: u8 = if tr == 0 { b'T' } else { b'F' };
+                    unsafe {
+                        libc::write(sync_fds[1], &byte as *const u8 as *const c_void, 1);
+                        libc::close(sync_fds[0]);
+                        libc::close(res_fds[0]);
+                        libc::close(res_fds[1]);
+                        libc::chdir(cwd_c.as_ptr());
+                    }
+                    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+                    if let Some(prog) = &seccomp_prog {
+                        let r = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+                        if r != 0 {
+                            if strict {
+                                sup_write("rustoot: seccomp strict: PR_SET_NO_NEW_PRIVS failed\n");
+                                unsafe { libc::_exit(125) };
+                            }
+                            sup_write("rustoot: warning: PR_SET_NO_NEW_PRIVS failed; seccomp not applied\n");
+                        } else if let Err(e) = seccompiler::apply_filter(prog) {
+                            if strict {
+                                let mut buf = String::from("rustoot: seccomp strict install failed: ");
+                                buf.push_str(&format!("{e}\n"));
+                                sup_write(&buf);
+                                unsafe { libc::_exit(125) };
+                            }
+                            let mut buf = String::from("rustoot: warning: seccomp not applied: ");
                             buf.push_str(&format!("{e}\n"));
                             sup_write(&buf);
-                            unsafe { libc::_exit(125) };
                         }
-                        let mut buf = String::from("rustoot: warning: seccomp not applied: ");
-                        buf.push_str(&format!("{e}\n"));
-                        sup_write(&buf);
+                    }
+                    if attempt_native {
+                        if let Some(nreq) = &native {
+                            match crate::native_loader::enter(nreq) {
+                                Ok(()) => unsafe { libc::_exit(126) },
+                                Err(e) => {
+                                    let mut buf = String::from("rustoot: native loader failed, falling back: ");
+                                    buf.push_str(&e);
+                                    buf.push('\n');
+                                    sup_write(&buf);
+                                    unsafe {
+                                        libc::write(err_fds[1], b"E".as_ptr() as *const c_void, 1);
+                                        libc::_exit(125);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    unsafe {
+                        libc::execve(prog_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                    }
+                    let err = std::io::Error::last_os_error();
+                    let mut buf = String::from("rustoot: execve failed: ");
+                    buf.push_str(&format!("{err}\n"));
+                    sup_write(&buf);
+                    unsafe { libc::_exit(127) };
+                }
+                if guest < 0 {
+                    break 1;
+                }
+                // Supervisor: read traced byte from this guest attempt.
+                let mut byte = [0u8; 1];
+                let n = unsafe { libc::read(sync_fds[0], byte.as_mut_ptr() as *mut c_void, 1) };
+                let traced = n == 1 && byte[0] == b'T';
+                let c = sup_wait(guest, traced, debug);
+                if attempt_native && c == 125 {
+                    // Native loader pre-jump failure? Respawn via interp.
+                    let mut pfd = libc::pollfd {
+                        fd: err_fds[0],
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let pr = unsafe { libc::poll(&mut pfd, 1, 200) };
+                    let mut is_err = false;
+                    if pr > 0 {
+                        let mut eb = [0u8; 1];
+                        let nr = unsafe { libc::read(err_fds[0], eb.as_mut_ptr() as *mut c_void, 1) };
+                        is_err = nr == 1 && eb[0] == b'E';
+                    }
+                    if is_err {
+                        attempt_native = false;
+                        continue;
                     }
                 }
-                unsafe {
-                    libc::execve(prog_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
-                }
-                // execve returned: error. Report via stderr, exit 127.
-                let err = std::io::Error::last_os_error();
-                let mut buf = String::from("rustoot: execve failed: ");
-                buf.push_str(&format!("{err}\n"));
-                sup_write(&buf);
-                unsafe { libc::_exit(127) };
-            }
-            if guest < 0 {
-                unsafe { libc::_exit(1) };
-            }
-            // Supervisor: read traced byte from guest.
-            unsafe {
-                libc::close(sync_fds[1]);
-                libc::close(res_fds[0]);
-            }
-            let mut byte = [0u8; 1];
-            let n = unsafe { libc::read(sync_fds[0], byte.as_mut_ptr() as *mut c_void, 1) };
-            unsafe { libc::close(sync_fds[0]) };
-            let traced = n == 1 && byte[0] == b'T';
-            let code = sup_wait(guest, traced, debug);
+                break c;
+            };
             let le = code.to_le_bytes();
             unsafe {
+                libc::close(sync_fds[0]);
+                libc::close(sync_fds[1]);
+                libc::close(err_fds[0]);
+                libc::close(err_fds[1]);
                 let mut off = 0;
                 while off < 4 {
                     let w = libc::write(res_fds[1], le[off..].as_ptr() as *const c_void, 4 - off);
@@ -784,6 +822,8 @@ pub async fn spawn_supervised(
         unsafe {
             libc::close(sync_fds[0]);
             libc::close(sync_fds[1]);
+            libc::close(err_fds[0]);
+            libc::close(err_fds[1]);
             libc::close(res_fds[1]);
         }
         let mut code_buf = [0u8; 4];

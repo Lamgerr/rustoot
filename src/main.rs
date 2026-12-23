@@ -23,6 +23,7 @@ mod binds;
 mod elfload;
 mod engine;
 mod engine_loader;
+mod native_loader;
 mod engine_mounts;
 mod engine_namespace;
 mod error;

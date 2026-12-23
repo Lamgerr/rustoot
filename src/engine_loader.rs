@@ -52,39 +52,77 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
         cmd_env.push(("RUSTOOT_HOST_HOME".into(), home));
     }
 
+    // Mode selection: native custom linker for glibc guests (with
+    // interp-exec fallback inside the supervisor on pre-jump
+    // failure); interp-exec for musl guests and static binaries.
+    let loader_env = std::env::var("RUSTOOT_LOADER").unwrap_or_default();
+    let is_musl = is_musl_plan(&plan);
+    let want_native = !is_musl
+        && !matches!(plan.kind, PlanKind::Static)
+        && loader_env != "interp";
+    let mut native_req: Option<crate::native_loader::NativeRequest> = None;
+
     match &plan.kind {
         PlanKind::Static => {
             // No ld.so, no shim: exec the host path directly.
-            // (Absolute opens inside the binary see the host FS —
-            // documented limitation of static guests.)
             remove_keys(&mut cmd_env, &["LD_PRELOAD", "LD_LIBRARY_PATH"]);
         }
         PlanKind::Dynamic { .. } | PlanKind::Script { .. } => {
             let shim = elfload::find_shim().ok_or_else(|| anyhow::anyhow!(shim_required_error()))?;
-            cmd_env.push(("LD_PRELOAD".into(), shim.display().to_string()));
-            // Guest libc SONAME for handle-scoped dlsym in the shim.
-            // Soname (not path): dlopen must dedup against the already
-            // loaded guest libc - a path-based dlopen can map a second,
-            // uninitialized copy (musl dies on first call into it).
-            if let Some(soname) = guest_libc_soname(&plan) {
-                cmd_env.push(("RUSTOOT_GUEST_LIBC_PATH".into(), soname));
-            }
-            let mut lib_dirs: Vec<PathBuf> = plan.lib_dirs_host.clone();
-            if let PlanKind::Dynamic { resolved_libs, .. } = &plan.kind {
-                for lib in resolved_libs {
-                    if let Some(parent) = lib.parent() {
-                        if !lib_dirs.contains(&parent.to_path_buf()) {
-                            lib_dirs.push(parent.to_path_buf());
+            if want_native {
+                // Native loader maps the shim itself as a preload
+                // object; no LD_PRELOAD env needed.
+                let mut lib_dirs: Vec<PathBuf> = plan.lib_dirs_host.clone();
+                if let PlanKind::Dynamic { resolved_libs, .. } = &plan.kind {
+                    for lib in resolved_libs {
+                        if let Some(parent) = lib.parent() {
+                            if !lib_dirs.contains(&parent.to_path_buf()) {
+                                lib_dirs.push(parent.to_path_buf());
+                            }
                         }
                     }
                 }
+                let ld_path = lib_dirs
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(":");
+                cmd_env.push(("LD_LIBRARY_PATH".into(), ld_path));
+                if let Some(soname) = guest_libc_soname(&plan) {
+                    cmd_env.push(("RUSTOOT_GUEST_LIBC_PATH".into(), soname));
+                }
+                native_req = Some(crate::native_loader::NativeRequest {
+                    rootfs: req.rootfs_host.clone(),
+                    guest_prog: plan.guest_program.clone(),
+                    argv: argv.clone(),
+                    env: cmd_env.clone(),
+                    shim: Some(shim),
+                    guest_uid: req.user.uid,
+                    guest_gid: req.user.gid,
+                    guest_cwd: req.guest_cwd.clone(),
+                });
+            } else {
+                cmd_env.push(("LD_PRELOAD".into(), shim.display().to_string()));
+                if let Some(soname) = guest_libc_soname(&plan) {
+                    cmd_env.push(("RUSTOOT_GUEST_LIBC_PATH".into(), soname));
+                }
+                let mut lib_dirs: Vec<PathBuf> = plan.lib_dirs_host.clone();
+                if let PlanKind::Dynamic { resolved_libs, .. } = &plan.kind {
+                    for lib in resolved_libs {
+                        if let Some(parent) = lib.parent() {
+                            if !lib_dirs.contains(&parent.to_path_buf()) {
+                                lib_dirs.push(parent.to_path_buf());
+                            }
+                        }
+                    }
+                }
+                let ld_path = lib_dirs
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(":");
+                cmd_env.push(("LD_LIBRARY_PATH".into(), ld_path));
             }
-            let ld_path = lib_dirs
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(":");
-            cmd_env.push(("LD_LIBRARY_PATH".into(), ld_path));
         }
     }
 
@@ -93,7 +131,7 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
         .join(req.guest_cwd.trim_start_matches('/'));
     let _ = std::fs::create_dir_all(&cwd_host);
 
-    crate::engine::spawn_supervised(&plan.host_program, &plan.argv, &cmd_env, &cwd_host, &req.seccomp).await
+    crate::engine::spawn_supervised(&plan.host_program, &plan.argv, &cmd_env, &cwd_host, &req.seccomp, native_req).await
 }
 
 
@@ -123,6 +161,24 @@ fn guest_libc_soname(plan: &crate::elfload::ExecPlan) -> Option<String> {
         return Some(base(interp_host));
     }
     None
+}
+
+
+fn is_musl_plan(plan: &crate::elfload::ExecPlan) -> bool {
+    match &plan.kind {
+        crate::elfload::PlanKind::Dynamic { interp_guest, resolved_libs, .. } => {
+            interp_guest.contains("musl")
+                || resolved_libs.iter().any(|p| {
+                    p.file_name()
+                        .map(|f| f.to_string_lossy().contains("musl"))
+                        .unwrap_or(false)
+                })
+        }
+        crate::elfload::PlanKind::Script { interp_guest, .. } => {
+            interp_guest.contains("musl")
+        }
+        crate::elfload::PlanKind::Static => false,
+    }
 }
 
 fn remove_keys(env: &mut Vec<(String, String)>, keys: &[&str]) {
