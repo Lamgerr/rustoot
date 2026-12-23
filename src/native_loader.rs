@@ -1083,6 +1083,8 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     // ---- set TP and run init arrays ---------------------------------------
     if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] globals done, running inits"); }
     set_tp(tp);
+    let skip_inits = std::env::var_os("RUSTOOT_NATIVE_NO_INIT").is_some();
+    if !skip_inits {
     for oi in (0..objects.len()).rev() {
         let elf = objects[oi].parse()?;
         let bias = objects[oi].bias;
