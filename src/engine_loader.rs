@@ -94,7 +94,12 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
                 native_req = Some(crate::native_loader::NativeRequest {
                     rootfs: req.rootfs_host.clone(),
                     guest_prog: plan.guest_program.clone(),
-                    argv: argv.clone(),
+                    // Native loader jumps directly to the guest binary -
+                    // argv[0] = guest program, rest = user args. No host
+                    // path needed (that's an ld.so convention).
+                    argv: std::iter::once(plan.guest_program.clone())
+                        .chain(argv.iter().skip(1).cloned())
+                        .collect(),
                     env: cmd_env.clone(),
                     shim: Some(shim),
                     guest_uid: req.user.uid,
