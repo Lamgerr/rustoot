@@ -303,43 +303,104 @@ fn sup_log_dec(prefix: &str, v: i64) {
     }
 }
 
-/// Supervisor wait loop. Runs in the forked supervisor process.
-/// Returns the guest exit code (128+sig when signalled).
-fn sup_wait(guest: i32, traced: bool, debug: bool) -> i32 {
+/// Supervisor wait loop (traced mode: waitpid(-1) so grandchildren
+/// created by the guest are traced too - their startup traps need
+/// the same skipping, e.g. bash pipelines exec'ing glibc helpers).
+/// Returns the MAIN guest's exit code (128+sig when signalled).
+fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
     use std::os::raw::c_void;
-    let mut stop_pending: Option<i32> = None;
+    #[cfg(target_arch = "aarch64")]
+    const NR_ROBUST: i64 = 99;
+    #[cfg(target_arch = "x86_64")]
+    const NR_ROBUST: i64 = 283;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const NR_ROBUST: i64 = 99;
+    #[cfg(target_arch = "aarch64")]
+    const NR_RSEQ: i64 = 293;
+    #[cfg(target_arch = "x86_64")]
+    const NR_RSEQ: i64 = 334;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const NR_RSEQ: i64 = 293;
+    #[cfg(target_arch = "aarch64")]
+    const NR_GETPID: i64 = 172;
+    #[cfg(target_arch = "x86_64")]
+    const NR_GETPID: i64 = 39;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const NR_GETPID: i64 = 172;
+    #[cfg(target_arch = "aarch64")]
+    const NR_CLONE: i64 = 220;
+    #[cfg(target_arch = "x86_64")]
+    const NR_CLONE: i64 = 56;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const NR_CLONE: i64 = 220;
+    #[cfg(target_arch = "aarch64")]
+    let (nr_i, ret_i, pc_i) = (8usize, 0usize, 32usize);
+    #[cfg(target_arch = "x86_64")]
+    let (nr_i, ret_i, pc_i) = (15usize, 10usize, 16usize);
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let (nr_i, ret_i, pc_i) = (8usize, 0usize, 32usize);
+
+    let mut options_done = false;
+    let mut stop_pending: Option<(i32, i32)> = None;
     loop {
         let mut status: libc::c_int = 0;
-        let flags = if traced { libc::WUNTRACED } else { 0 };
-        let w = unsafe { libc::waitpid(guest, &mut status, flags) };
+        let w = unsafe { libc::waitpid(-1, &mut status, libc::WUNTRACED) };
         if w < 0 {
             let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             if e == libc::EINTR {
                 let sig = SUP_PENDING.swap(0, std::sync::atomic::Ordering::SeqCst);
                 if sig != 0 {
-                    unsafe { libc::kill(guest, sig) };
+                    unsafe { libc::kill(main_guest, sig) };
                 }
                 continue;
             }
             return 1;
         }
+        let pid = w;
         if unsafe { libc::WIFEXITED(status) } {
-            return unsafe { libc::WEXITSTATUS(status) };
+            if pid == main_guest {
+                return unsafe { libc::WEXITSTATUS(status) };
+            }
+            continue;
         }
         if unsafe { libc::WIFSIGNALED(status) } {
-            return 128 + unsafe { libc::WTERMSIG(status) };
+            if pid == main_guest {
+                return 128 + unsafe { libc::WTERMSIG(status) };
+            }
+            continue;
         }
         if !unsafe { libc::WIFSTOPPED(status) } {
             continue;
         }
         let sig = unsafe { libc::WSTOPSIG(status) };
         if debug {
-            sup_log_dec("[trace] stop sig=", sig as i64);
+            sup_log_dec("[trace] stop pid-sig=", sig as i64);
         }
-        if !traced {
-            // Should not happen without TRACEME (no WUNTRACED), but
-            // never leave a stopped child wedged.
-            unsafe { libc::kill(guest, libc::SIGCONT) };
+        let cont = |p: i32, sign: i32| unsafe {
+            libc::ptrace(
+                libc::PTRACE_CONT,
+                p,
+                core::ptr::null_mut::<c_void>(),
+                sign as *mut c_void,
+            )
+        };
+        if sig == libc::SIGTRAP {
+            if !options_done && pid == main_guest {
+                // Trace forks/clones from now on (grandchildren traps).
+                unsafe {
+                    libc::ptrace(
+                        libc::PTRACE_SETOPTIONS,
+                        pid,
+                        core::ptr::null_mut::<c_void>(),
+                        (libc::PTRACE_O_TRACECLONE
+                            | libc::PTRACE_O_TRACEFORK
+                            | libc::PTRACE_O_TRACEVFORK) as *mut c_void,
+                    )
+                };
+                options_done = true;
+            }
+            stop_pending = None;
+            cont(pid, 0);
             continue;
         }
         if sig == libc::SIGSYS {
@@ -355,177 +416,174 @@ fn sup_wait(guest: i32, traced: bool, debug: bool) -> i32 {
             let get = unsafe {
                 libc::ptrace(
                     libc::PTRACE_GETREGSET,
-                    guest as libc::pid_t,
+                    pid,
                     1usize as *mut c_void,
                     &mut iov as *mut libc::iovec as *mut c_void,
                 )
             };
             let mut handled = false;
             if get == 0 {
-                #[cfg(target_arch = "aarch64")]
-                let (nr_i, ret_i, pc_i) = (8usize, 0usize, 32usize);
-                #[cfg(target_arch = "x86_64")]
-                let (nr_i, ret_i, pc_i) = (15usize, 10usize, 16usize);
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                let (nr_i, ret_i, pc_i) = (8usize, 0usize, 32usize);
                 let nr = regs.v[nr_i] as i64;
-                // Syscall numbers differ per arch (set_robust_list:
-                // aarch64 99, x86_64 283; rseq: 293 vs 334).
-                #[cfg(target_arch = "aarch64")]
-                const NR_ROBUST: i64 = 99;
-                #[cfg(target_arch = "x86_64")]
-                const NR_ROBUST: i64 = 283;
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                const NR_ROBUST: i64 = 99;
-                #[cfg(target_arch = "aarch64")]
-                const NR_RSEQ: i64 = 293;
-                #[cfg(target_arch = "x86_64")]
-                const NR_RSEQ: i64 = 334;
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                const NR_RSEQ: i64 = 293;
-                // set_robust_list: swap nr to getpid (harmless success
-                // flow; pc-skip corrupts glibc's syscall wrapper).
-                // rseq/clone3/openat2: fabulate -ENOSYS + skip svc.
-                #[cfg(target_arch = "aarch64")]
-                const NR_GETPID: i64 = 172;
-                #[cfg(target_arch = "x86_64")]
-                const NR_GETPID: i64 = 39;
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                const NR_GETPID: i64 = 172;
-                let fake: Option<u64> = match nr {
-                    NR_ROBUST => None, // handled by nr-swap below
-                    NR_RSEQ | 435 | 437 => Some((-38i64) as u64),
-                    _ => None,
-                };
+                if debug {
+                    sup_log_dec("[trace] SIGSYS nr=", nr);
+                }
                 if nr == NR_ROBUST {
+                    // Swap to getpid; let the svc execute harmlessly.
                     regs.v[nr_i] = NR_GETPID as u64;
                     let mut iov2 = libc::iovec {
                         iov_base: &mut regs as *mut Regs as *mut c_void,
                         iov_len: core::mem::size_of::<Regs>(),
                     };
-                    let setr = unsafe {
+                    handled = unsafe {
                         libc::ptrace(
                             libc::PTRACE_SETREGSET,
-                            guest as libc::pid_t,
+                            pid,
                             1usize as *mut c_void,
                             &mut iov2 as *mut libc::iovec as *mut c_void,
                         )
-                    };
-                    if setr != 0 {
-                        unsafe {
+                    } == 0;
+                } else if nr == 435 {
+                    // clone3 -> clone translation in registers.
+                    // clone_args layout: flags(0) pidfd(8) child_tid(16)
+                    // parent_tid(24) exit_signal(32) stack(40)
+                    // stack_size(48) tls(56) ... (u64 words)
+                    let base = regs.v[0];
+                    let mut words = [0u64; 9];
+                    let mut ok = true;
+                    for i in 0..9usize {
+                        let v = unsafe {
                             libc::ptrace(
-                                libc::PTRACE_CONT,
-                                guest as libc::pid_t,
+                                libc::PTRACE_PEEKDATA,
+                                pid,
+                                (base as *mut c_void).add(i * 8),
                                 core::ptr::null_mut::<c_void>(),
-                                sig as *mut c_void,
                             )
                         };
-                        continue;
+                        words[i] = v as u64;
                     }
-                    stop_pending = None;
-                    unsafe {
-                        libc::ptrace(
-                            libc::PTRACE_CONT,
-                            guest as libc::pid_t,
-                            core::ptr::null_mut::<c_void>(),
-                            core::ptr::null_mut::<c_void>(),
-                        )
+                    let _ = ok;
+                    let flags = words[0] | (words[4] & 0xff);
+                    let stack_top = if words[6] != 0 {
+                        words[5].wrapping_add(words[6])
+                    } else {
+                        words[5]
                     };
-                    continue;
-                }
-                if debug {
-                    sup_log_dec("[trace] SIGSYS nr=", nr);
-                }
-                if let Some(f) = fake {
-                    regs.v[ret_i] = f;
+                    regs.v[ret_i] = flags;
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        regs.v[1] = stack_top;
+                        regs.v[2] = words[3];
+                        regs.v[3] = words[2];
+                        regs.v[4] = words[7];
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        // clone(rdi=flags, rsi=stack, rdx=ptid, r10=ctid, r8=tls)
+                        // regs indices: rdi=5? user_regs x86_64: r15..r12,rbp,rbx,r11,r10,r9,r8 =
+                        // indices 0..9, rax=10, rcx=11, rdx=12, rsi=13, rdi=14
+                        regs.v[14] = flags;
+                        regs.v[13] = stack_top;
+                        regs.v[12] = words[3];
+                        regs.v[9] = words[2];
+                        regs.v[8] = words[7];
+                    }
+                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                    {
+                        regs.v[1] = stack_top;
+                        regs.v[2] = words[3];
+                        regs.v[3] = words[2];
+                        regs.v[4] = words[7];
+                    }
+                    regs.v[nr_i] = NR_CLONE as u64;
+                    let mut iov2 = libc::iovec {
+                        iov_base: &mut regs as *mut Regs as *mut c_void,
+                        iov_len: core::mem::size_of::<Regs>(),
+                    };
+                    handled = unsafe {
+                        libc::ptrace(
+                            libc::PTRACE_SETREGSET,
+                            pid,
+                            1usize as *mut c_void,
+                            &mut iov2 as *mut libc::iovec as *mut c_void,
+                        )
+                    } == 0;
+                } else if nr == NR_RSEQ || nr == 437 {
+                    regs.v[ret_i] = (-38i64) as u64;
                     regs.v[pc_i] += if cfg!(target_arch = "x86_64") { 2 } else { 4 };
                     let mut iov2 = libc::iovec {
                         iov_base: &mut regs as *mut Regs as *mut c_void,
                         iov_len: core::mem::size_of::<Regs>(),
                     };
-                    let setr = unsafe {
+                    handled = unsafe {
                         libc::ptrace(
                             libc::PTRACE_SETREGSET,
-                            guest as libc::pid_t,
+                            pid,
                             1usize as *mut c_void,
                             &mut iov2 as *mut libc::iovec as *mut c_void,
                         )
-                    };
-                    if setr == 0 {
-                        handled = true;
-                    }
+                    } == 0;
                 }
+                let _ = &mut ok;
             }
             stop_pending = None;
             if handled {
-                unsafe {
-                    libc::ptrace(
-                        libc::PTRACE_CONT,
-                        guest as libc::pid_t,
-                        core::ptr::null_mut::<c_void>(),
-                        core::ptr::null_mut::<c_void>(),
-                    )
-                };
+                cont(pid, 0);
             } else {
-                // Unknown trap: deliver SIGSYS (dies as untraced would).
-                unsafe {
-                    libc::ptrace(
-                        libc::PTRACE_CONT,
-                        guest as libc::pid_t,
-                        core::ptr::null_mut::<c_void>(),
-                        sig as *mut c_void,
-                    )
-                };
+                cont(pid, sig);
             }
-        } else if sig == libc::SIGTRAP {
-            stop_pending = None;
-            unsafe {
-                libc::ptrace(
-                    libc::PTRACE_CONT,
-                    guest as libc::pid_t,
-                    core::ptr::null_mut::<c_void>(),
-                    core::ptr::null_mut::<c_void>(),
-                )
-            };
-        } else if sig == libc::SIGSTOP
+            continue;
+        }
+        if sig == libc::SIGSTOP
             || sig == libc::SIGTSTP
             || sig == libc::SIGTTIN
             || sig == libc::SIGTTOU
         {
-            if stop_pending == Some(sig) {
+            if stop_pending == Some((pid, sig)) {
                 stop_pending = None;
-                unsafe {
-                    libc::ptrace(
-                        libc::PTRACE_CONT,
-                        guest as libc::pid_t,
-                        core::ptr::null_mut::<c_void>(),
-                        core::ptr::null_mut::<c_void>(),
-                    );
-                    // Non-interactive guests have no shell to fg them.
-                    libc::kill(guest, libc::SIGCONT);
-                };
+                cont(pid, 0);
+                unsafe { libc::kill(pid, libc::SIGCONT) };
             } else {
-                stop_pending = Some(sig);
-                unsafe {
-                    libc::ptrace(
-                        libc::PTRACE_CONT,
-                        guest as libc::pid_t,
-                        core::ptr::null_mut::<c_void>(),
-                        sig as *mut c_void,
-                    )
-                };
+                stop_pending = Some((pid, sig));
+                cont(pid, sig);
             }
-        } else {
-            stop_pending = None;
-            unsafe {
-                libc::ptrace(
-                    libc::PTRACE_CONT,
-                    guest as libc::pid_t,
-                    core::ptr::null_mut::<c_void>(),
-                    sig as *mut c_void,
-                )
-            };
+            continue;
         }
+        stop_pending = None;
+        cont(pid, sig);
+    }
+}
+
+/// Untraced supervisor wait (TRACEME unavailable): plain waitpid on
+/// the main guest only, forwarding recorded signals.
+fn sup_wait_plain(main_guest: i32) -> i32 {
+    loop {
+        let mut status: libc::c_int = 0;
+        let w = unsafe { libc::waitpid(main_guest, &mut status, 0) };
+        if w < 0 {
+            let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if e == libc::EINTR {
+                let sig = SUP_PENDING.swap(0, std::sync::atomic::Ordering::SeqCst);
+                if sig != 0 {
+                    unsafe { libc::kill(main_guest, sig) };
+                }
+                continue;
+            }
+            return 1;
+        }
+        if unsafe { libc::WIFEXITED(status) } {
+            return unsafe { libc::WEXITSTATUS(status) };
+        }
+        if unsafe { libc::WIFSIGNALED(status) } {
+            return 128 + unsafe { libc::WTERMSIG(status) };
+        }
+    }
+}
+
+fn sup_wait(guest: i32, traced: bool, debug: bool) -> i32 {
+    if traced {
+        sup_wait_traced(guest, debug)
+    } else {
+        sup_wait_plain(guest)
     }
 }
 
