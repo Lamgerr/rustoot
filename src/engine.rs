@@ -214,6 +214,93 @@ pub async fn execute(req: RunRequest, cfg: &Config) -> Result<i32> {
     }
 }
 
+/// Trap-skipper wait loop (used when the child was TRACEME'd).
+///
+/// Android's app seccomp policy TRAPS (SIGSYS) syscalls glibc makes
+/// at startup (set_robust_list, rseq, clone3, openat2). A stacked
+/// seccomp filter cannot downgrade TRAP, and the LD_PRELOAD shim's
+/// SIGSYS handler installs too late (glibc TLS setup precedes preload
+/// constructors). So the supervisor ptrace-traces ONLY the initial
+/// exec and signal stops: trapped syscalls are skipped in registers
+/// with a fabricated return (0 for set_robust_list, -ENOSYS for the
+/// probe-style calls glibc falls back from). No syscall tracing, no
+/// path translation here - that remains the shim's job. Overhead is
+/// one stop per trapped call, typically a handful per process.
+#[cfg(target_os = "linux")]
+fn wait_traced(pid: i32) -> i32 {
+    use std::os::raw::c_void;
+    loop {
+        let mut status: libc::c_int = 0;
+        let w = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if w < 0 {
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                _ => return 1,
+            }
+        }
+        if unsafe { libc::WIFEXITED(status) } != 0 {
+            return unsafe { libc::WEXITSTATUS(status) };
+        }
+        if unsafe { libc::WIFSIGNALED(status) } != 0 {
+            return 128 + unsafe { libc::WTERMSIG(status) };
+        }
+        if unsafe { libc::WIFSTOPPED(status) } == 0 {
+            continue;
+        }
+        let sig = unsafe { libc::WSTOPSIG(status) };
+        if sig == libc::SIGSYS {
+            // Read registers, fake the return, skip the syscall insn.
+            #[repr(C)]
+            struct Regs { v: [u64; 34] }
+            let mut regs = Regs { v: [0; 34] };
+            let mut iov = libc::iovec {
+                iov_base: &mut regs as *mut Regs as *mut c_void,
+                iov_len: core::mem::size_of::<Regs>(),
+            };
+            let get = unsafe {
+                libc::ptrace(libc::PTRACE_GETREGSET, pid as libc::pid_t, 1usize as *mut c_void, &mut iov as *mut libc::iovec as *mut c_void)
+            };
+            if get == 0 {
+                #[cfg(target_arch = "aarch64")]
+                let (nr_i, ret_i, pc_i) = (8usize, 0usize, 32usize);
+                #[cfg(target_arch = "x86_64")]
+                let (nr_i, ret_i, pc_i) = (15usize, 10usize, 16usize);
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                let (nr_i, ret_i, pc_i) = (8usize, 0usize, 32usize);
+                let nr = regs.v[nr_i] as i64;
+                let fake: Option<u64> = match nr {
+                    283 => Some(0),                    // set_robust_list
+                    293 | 435 | 437 => Some((-38i64) as u64), // rseq/clone3/openat2 -> ENOSYS
+                    _ => None,
+                };
+                if let Some(f) = fake {
+                    regs.v[ret_i] = f;
+                    regs.v[pc_i] += if cfg!(target_arch = "x86_64") { 2 } else { 4 };
+                    let mut iov2 = libc::iovec {
+                        iov_base: &mut regs as *mut Regs as *mut c_void,
+                        iov_len: core::mem::size_of::<Regs>(),
+                    };
+                    unsafe {
+                        libc::ptrace(libc::PTRACE_SETREGSET, pid as libc::pid_t, 1usize as *mut c_void, &mut iov2 as *mut libc::iovec as *mut c_void);
+                    }
+                    unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), core::ptr::null_mut::<c_void>()) };
+                    continue;
+                }
+            }
+            // Unknown trap: deliver SIGSYS (process dies as it would untraced).
+            unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), sig as *mut c_void) };
+        } else if sig == libc::SIGTRAP {
+            // Exec trap / breakpoint: suppress and continue.
+            unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), core::ptr::null_mut::<c_void>()) };
+        } else if sig == libc::SIGSTOP || sig == libc::SIGTSTP || sig == libc::SIGTTIN || sig == libc::SIGTTOU {
+            unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), sig as *mut c_void) };
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        } else {
+            unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), sig as *mut c_void) };
+        }
+    }
+}
+
 /// Spawn a child under the tokio supervisor with inherited stdio,
 /// signal forwarding, proxy-env passthrough, and (for the loader
 /// engine) the seccomp profile installed in the child via pre_exec.
@@ -246,6 +333,36 @@ pub async fn spawn_supervised(
     for var in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "NO_PROXY"] {
         if let Ok(v) = std::env::var(var) {
             cmd.env(var, v);
+        }
+    }
+
+    // Trap-skipper: TRACEME in the child so the supervisor can skip
+    // Android-filter-trapped startup syscalls (see wait_traced).
+    // Result byte travels back over a pipe (pre_exec-safe write).
+    let (report_r, report_w) = {
+        let mut fds = [0i32; 2];
+        let r = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        if r != 0 {
+            (-1, -1)
+        } else {
+            (fds[0], fds[1])
+        }
+    };
+    let traced_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if report_w >= 0 {
+        let flag = traced_ok.clone();
+        // SAFETY: pre_exec child between fork and exec; only ptrace(2)
+        // and a pipe write(2) - both async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                let r = libc::ptrace(libc::PTRACE_TRACEME, 0, core::ptr::null_mut::<libc::c_void>(), core::ptr::null_mut::<libc::c_void>());
+                let ok = r == 0;
+                let byte: u8 = if ok { b'T' } else { b'F' };
+                libc::write(report_w, &byte as *const u8 as *const libc::c_void, 1);
+                libc::close(report_w);
+                let _ = flag;
+                Ok(())
+            });
         }
     }
 
@@ -289,6 +406,17 @@ pub async fn spawn_supervised(
         .spawn()
         .with_context(|| format!("spawning {}", program.display()))?;
 
+    let is_traced = if report_r >= 0 {
+        unsafe { libc::close(report_w) };
+        let mut b = [0u8; 1];
+        let n = unsafe { libc::read(report_r, b.as_mut_ptr() as *mut libc::c_void, 1) };
+        unsafe { libc::close(report_r) };
+        n == 1 && b[0] == b'T'
+    } else {
+        false
+    };
+    let _ = traced_ok;
+
     #[cfg(unix)]
     let forward_handles: Vec<tokio::task::AbortHandle> = {
         let mut handles = Vec::new();
@@ -318,27 +446,48 @@ pub async fn spawn_supervised(
     #[cfg(not(unix))]
     let forward_handles: Vec<tokio::task::AbortHandle> = Vec::new();
 
-    let status = child.wait().await.context("waiting for guest child")?;
+    let code = if is_traced {
+        match child.id() {
+            Some(pid) => {
+                // NOTE: tokio owns the Child handle; wait_traced drives
+                // waitpid directly. SIGCHLD handling must not race:
+                // tokio's wait would reap too, so we never call it here.
+                let pid_i = pid as i32;
+                // tokio's Child drop does not reap (kill_on_drop is
+                // false by default) and we never call .wait() on this
+                // branch, so driving waitpid ourselves is race-free.
+                // Blocking loop runs on the blocking pool.
+                match tokio::task::spawn_blocking(move || wait_traced(pid_i)).await {
+                    Ok(code) => code,
+                    Err(_) => 1,
+                }
+            }
+            None => 1,
+        }
+    } else {
+        let status = child.wait().await.context("waiting for guest child")?;
+        match status.code() {
+            Some(c) => c,
+            None => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    match status.signal() {
+                        Some(sig) => 128 + sig,
+                        None => 1,
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    1
+                }
+            }
+        }
+    };
     for h in &forward_handles {
         h.abort();
     }
-    Ok(match status.code() {
-        Some(c) => c,
-        None => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                match status.signal() {
-                    Some(sig) => 128 + sig,
-                    None => 1,
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                1
-            }
-        }
-    })
+    Ok(code)
 }
 
 fn warn_fd2(msg: &str) {
