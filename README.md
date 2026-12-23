@@ -8,7 +8,7 @@
 **The rootless Linux environment engine for Android that replaces proot.**
 Rustoot installs real distro root filesystems (Debian, Ubuntu, Alpine,
 Arch Linux ARM — or any local tarball) and runs programs inside them
-**without ptrace path translation and without invoking `proot`**.
+**without per-syscall ptrace path translation and without invoking `proot`**.
 
 ```sh
 rustoot install alpine
@@ -19,8 +19,9 @@ rustoot snapshot restore debian before-upgrade --yes
 rustoot doctor
 ```
 
-> 📚 **Deep dive:** [`v0.3.1.md`](v0.3.1.md) documents the full design,
-> benchmarks, and limitations. [`CONCEPT.md`](CONCEPT.md) is the original
+> 📚 **Deep dive:** [`v0.5.0.md`](v0.5.0.md) and
+> [`v0.3.1.md`](v0.3.1.md) document the design, benchmarks, and
+> limitations. [`CONCEPT.md`](CONCEPT.md) is the original
 > concept; [`APOLOGY.txt`](APOLOGY.txt) records why an earlier
 > proot-based design was rejected.
 
@@ -56,19 +57,22 @@ starts from that measured reality (probed live, see `rustoot doctor`):
 | seccomp user-notification | ❌ `EINVAL` (needs kernel ≥ 5.0) | No kernel-mediated path rewriting |
 | FUSE passthrough | ❌ needs Android 12+ / kernel ≥ 5.11 / privileges | Detected, not used |
 
-So the default engine is a **userspace ELF loader + `LD_PRELOAD` shim**:
+So the default fast path is **guest `ld.so` + `LD_PRELOAD` shim**:
 guest binaries run as ordinary userspace processes (the guest's own
 `ld.so` loads the guest libc), and path translation happens inside
-guest libc calls — no per-syscall kernel trapping. Where namespaces
-*are* available (rooted devices, desktop Linux), rustoot switches to a
-full namespace + OverlayFS engine automatically.
+guest libc calls — no per-syscall kernel trapping. The custom ELF
+loader is opt-in (`RUSTOOT_LOADER=native`) and still experimental.
+A selective seccomp-TRACE prototype (`RUSTOOT_LOADER=trace`) covers
+static/raw binaries that bypass the shim. Where namespaces *are*
+available (rooted devices, desktop Linux), rustoot switches to a full
+namespace + OverlayFS engine automatically.
 
 ## Quick Start
 
 Download the release pair (binary + shim must stay together):
 
 ```sh
-gh release download v0.3.1 -p 'rustoot-aarch64-linux-android' -p 'rustoot_shim-aarch64.so'
+gh release download v0.5.0 -p 'rustoot-aarch64-linux-android' -p 'rustoot_shim-aarch64.so'
 chmod +x rustoot-aarch64-linux-android
 ./rustoot-aarch64-linux-android --version
 ```
@@ -95,17 +99,22 @@ Install and run a distro:
 │  run ──────► engine selection (doctor probes)                  │
 │      ├─► NAMESPACE ENGINE   unshare + pivot_root + OverlayFS   │
 │      │                      + seccomp-bpf (permissive kernels) │
-│      └─► USERSPACE LOADER   goblin ELF plan (PT_INTERP,        │
-│                             DT_NEEDED resolution)              │
+│      └─► INTERP + SHIM     default; guest ld.so + LD_PRELOAD   │
 │              │                                                 │
 │              ▼ exec guest interpreter                          │
 │         guest ld.so ──► guest libc ──► librustoot_shim.so      │
 │              (LD_PRELOAD: open/stat/execve/... rewritten       │
 │               to host paths, raw syscalls, fake uid/gid)       │
+│                                                                │
+│          TRACE (opt-in)     seccomp RET_TRACE on path/exec     │
+│              │              syscalls only; static/raw coverage │
+│              ▼                                                 │
+│         guest program ──► supervisor PTRACE_CONT               │
+│                           (path args rewritten in tracee)       │
 └─────────────────────────────────────────────────────────────────┘
-        ▲ supervisor process (loader engine only):
-          ptrace used ONLY to skip 4 Android-trapped startup
-          syscalls; never for path translation
+        ▲ supervisor process (interp + trace engines):
+          interp: ptrace used ONLY to skip 4 Android-trapped startup
+          syscalls. trace: one stop per selected path syscall.
 ```
 
 **Loader engine, step by step:**
@@ -132,7 +141,7 @@ glibc makes at startup that Bionic doesn't. glibc dies on them
 supervisor does, minimally: `set_robust_list` is swapped to `getpid`
 (harmless success flow), the other three get `-ENOSYS` or a
 `clone3→clone` register translation so glibc falls back gracefully.
-This is the *only* ptrace use — a handful of stops per process,
+In the default interp engine this is the only ptrace use — a handful of stops per process,
 zero per-file-operation cost. Musl guests never trigger it.
 
 **Supporting layers:** `openat2(RESOLVE_BENEATH)` jail for host-side
@@ -207,7 +216,9 @@ config.toml        # seccomp_profile, force_loader, ...
 Key environment variables: `RUSTOOT_HOME`, `RUSTOOT_CONFIG`,
 `RUSTOOT_SHIM`, `RUSTOOT_FORCE_NS` / `RUSTOOT_FORCE_LOADER`,
 `RUSTOOT_SHIM_DEBUG=1` (shim tracing), `RUSTOOT_TRACE_DEBUG=1`
-(supervisor tracing).
+(supervisor tracing), and `RUSTOOT_LOADER=interp|native|trace`
+(default: `interp`; `native` is experimental; `trace` is the
+static/raw-binary prototype).
 
 ## Limitations
 
@@ -216,8 +227,15 @@ Key environment variables: `RUSTOOT_HOME`, `RUSTOOT_CONFIG`,
   isolated to shim-adjacent code but not yet fixed. `bash`, `dpkg`,
   and coreutils work. Detailed status in [`v0.3.1.md`](v0.3.1.md).
 - **Static binaries and raw-syscall programs** (Go-style direct
-  `svc`) bypass the shim: they exec from the rootfs but their
-  absolute opens see the host filesystem.
+  `svc`) bypass the shim. `RUSTOOT_LOADER=trace` is the prototype for
+  them: it translates a selected syscall set with `PTRACE_CONT` +
+  `SECCOMP_RET_TRACE`. Current gaps: `getcwd` results still show host
+  paths, `openat2` is left to the Android SIGSYS emulation, and the
+  prototype scratch page is a reserved page below the tracee stack
+  (mmap injection is present as an experiment but falls back).
+- **Native ELF loader** (`RUSTOOT_LOADER=native`) remains experimental:
+  the default path is guest `ld.so` + shim. Do not set `native` on a
+  production Termux setup yet.
 - **`execl*` family** is not interposed (stable Rust limitation);
   `execve`/`execv`/`execvp` are.
 - **`/proc`, `/dev`, `/sys`** pass through to the host; shared
@@ -228,14 +246,38 @@ Key environment variables: `RUSTOOT_HOME`, `RUSTOOT_CONFIG`,
 - `set_robust_list` is emulated, so kernel robust-futex wakeup on
   thread death is degraded for glibc guests (functionally silent).
 
-## Building
+## Benchmarks
 
-CI (`.github/workflows/build.yml`) runs `cargo test` and builds
-`aarch64-linux-android` (binary + shim) on every push to `main`.
-Publishing a release is a step in the same workflow:
+`rustoot bench` runs `true`, `sh -c true`, `find /usr`, `grep -R`, and
+`tar tf` under `interp`, `native`, and `trace`, records p50/p95/min,
+peak RSS, exit code, and ptrace stop counts, and optionally compares an
+external PRoot prefix (`--baseline-cmd 'proot-distro login debian --'`).
+PRoot is only a benchmark comparator; rustoot has **no runtime proot
+dependency**.
 
 ```sh
-git tag v0.3.1 && git push origin v0.3.1
+RUSTOOT_HOME=$HOME/.rustoot ./scripts/bench.sh \
+  "$HOME/.rustoot/distros/debian/rootfs" bench.json 30
+jq '.records[] | {workload,mode,p50_ms,peak_rss_kb,exit_code,stops}' bench.json
+```
+
+A local x86_64 Debian trixie run (30 reps) measured roughly 3.7 ms p50
+for `true` in `interp` mode with **1 stop**, versus native's 20 ms /
+2 stops. The trace engine is a prototype and is much slower on
+recursive `find`/`grep`; the benchmark publishes that result instead of
+hiding it. No PRoot comparison was measured in this environment (no
+proot binary was installed); the harness supports one when available.
+
+## Building
+
+CI (`.github/workflows/build.yml`) runs the workspace tests and a
+native **aarch64 Linux** integration job (mini rootfs fixture:
+`/bin/true`, `/bin/sh`, `/bin/echo`, `find`, `head`), plus the
+`aarch64-linux-android` release build (binary + shim) on every push to
+`main`. Publishing a release is a step in the same workflow:
+
+```sh
+git tag v0.5.0 && git push origin v0.5.0
 # attaches rustoot-aarch64-linux-android + rustoot_shim-aarch64.so
 ```
 

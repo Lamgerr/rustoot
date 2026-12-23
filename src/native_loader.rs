@@ -20,7 +20,7 @@
 use anyhow::{Context, Result};
 use std::ffi::CString;
 use goblin::elf::program_header::{PT_LOAD, PT_TLS};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub struct NativeRequest {

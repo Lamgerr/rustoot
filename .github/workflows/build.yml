@@ -16,8 +16,64 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: build shim for guest-exec regression
+        run: cargo build --release -p rustoot_shim --locked
       - name: cargo test
-        run: cargo test --locked
+        run: cargo test --workspace --locked
+
+  test-arm64:
+    name: test + integration (native arm64)
+    runs-on: ubuntu-24.04-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo build --release --locked
+        run: cargo build --release --workspace --locked
+      - name: cargo test --locked
+        run: cargo test --workspace --locked
+      - name: build mini Debian-like rootfs fixture
+        run: |
+          set -eu
+          ROOT="$RUNNER_TEMP/rootfs"
+          mkdir -p "$ROOT/bin" "$ROOT/usr/bin" "$ROOT/etc" "$ROOT/tmp" "$ROOT/lib" "$ROOT/lib64" "$ROOT/usr/lib"
+          for b in /bin/true /bin/sh /bin/echo /usr/bin/find /usr/bin/head; do
+            src="$(readlink -f "$b")"
+            mkdir -p "$ROOT$(dirname "$b")"
+            cp -L "$src" "$ROOT$b"
+            chmod 755 "$ROOT$b"
+            ldd "$b" 2>/dev/null | awk '/=>/ {print $3} /^\// {print $1}' | while read -r dep; do
+              [ -n "$dep" ] || continue
+              [ -e "$dep" ] || continue
+              mkdir -p "$ROOT$(dirname "$dep")"
+              cp -L "$dep" "$ROOT$dep"
+            done
+          done
+          printf 'root:x:0:0:root:/root:/bin/sh\n' > "$ROOT/etc/passwd"
+          printf 'root:x:0:\n' > "$ROOT/etc/group"
+          printf 'nameserver 127.0.0.1\n' > "$ROOT/etc/resolv.conf"
+          tar -C "$ROOT" -czf "$RUNNER_TEMP/fixture.tar.gz" .
+          ls -lh "$RUNNER_TEMP/fixture.tar.gz"
+      - name: rustoot install fixture
+        env:
+          RUSTOOT_HOME: ${{ runner.temp }}/rustoot-home
+        run: |
+          set -eu
+          mkdir -p "$RUSTOOT_HOME"
+          ./target/release/rustoot install ci --from-file "$RUNNER_TEMP/fixture.tar.gz"
+      - name: rustoot integration smoke (default interp mode)
+        env:
+          RUSTOOT_HOME: ${{ runner.temp }}/rustoot-home
+          RUSTOOT_FORCE_LOADER: "1"
+        run: |
+          set -eu
+          ./target/release/rustoot run ci -- /bin/true
+          out=$(./target/release/rustoot run ci -- /bin/sh -c 'echo NATIVE_OK')
+          echo "$out"
+          echo "$out" | grep -q NATIVE_OK
+          ./target/release/rustoot run ci -- /bin/echo hello
+          ./target/release/rustoot run ci -- /bin/sh -c 'find /usr -type f | head'
+      - name: record termux manual validation note
+        run: echo "Termux/Android behavior is validated manually on-device; this job is native aarch64 Linux glibc."
 
   build-android:
     name: build (aarch64 android)

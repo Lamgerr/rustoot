@@ -18,9 +18,8 @@ use crate::config::{Config, SeccompProfileName};
 use crate::doctor;
 use crate::engine_namespace::{self, NamespaceSpec, PreExec};
 use crate::state::DistroMeta;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineKind {
@@ -333,7 +332,7 @@ fn sup_log_hex(prefix: &str, v: u64) {
 /// created by the guest are traced too - their startup traps need
 /// the same skipping, e.g. bash pipelines exec'ing glibc helpers).
 /// Returns the MAIN guest's exit code (128+sig when signalled).
-fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
+fn sup_wait_traced(main_guest: i32, debug: bool, mut trace: Option<crate::engine_trace::TraceCtx>) -> i32 {
     use std::os::raw::c_void;
     #[cfg(target_arch = "aarch64")]
     const NR_ROBUST: i64 = 99;
@@ -368,6 +367,7 @@ fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
 
     let mut options_done = false;
     let mut stop_pending: Option<(i32, i32)> = None;
+    let mut total_stops: u64 = 0;
     loop {
         let mut status: libc::c_int = 0;
         let w = unsafe { libc::waitpid(-1, &mut status, libc::WUNTRACED) };
@@ -385,12 +385,18 @@ fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
         let pid = w;
         if unsafe { libc::WIFEXITED(status) } {
             if pid == main_guest {
+                if debug {
+                    sup_log_dec("[trace] total_stops=", total_stops as i64);
+                }
                 return unsafe { libc::WEXITSTATUS(status) };
             }
             continue;
         }
         if unsafe { libc::WIFSIGNALED(status) } {
             if pid == main_guest {
+                if debug {
+                    sup_log_dec("[trace] total_stops=", total_stops as i64);
+                }
                 return 128 + unsafe { libc::WTERMSIG(status) };
             }
             continue;
@@ -398,10 +404,7 @@ fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
         if !unsafe { libc::WIFSTOPPED(status) } {
             continue;
         }
-        let sig = unsafe { libc::WSTOPSIG(status) };
-        if debug {
-            sup_log_dec("[trace] stop pid-sig=", sig as i64);
-        }
+        total_stops += 1;
         let cont = |p: i32, sign: i32| unsafe {
             libc::ptrace(
                 libc::PTRACE_CONT,
@@ -410,20 +413,51 @@ fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
                 sign as *mut c_void,
             )
         };
+        let sig = unsafe { libc::WSTOPSIG(status) };
+        let event = (status >> 16) as u32;
+        if debug && event != 0 {
+            sup_log_dec("[trace] event=", event as i64);
+        }
+        if debug {
+            sup_log_dec("[trace] stop pid-sig=", sig as i64);
+        }
+        if event == libc::PTRACE_EVENT_SECCOMP as u32 {
+            if let Some(t) = trace.as_ref() {
+                crate::engine_trace::handle_seccomp(pid, t);
+            }
+            stop_pending = None;
+            cont(pid, 0);
+            continue;
+        }
+        if event == libc::PTRACE_EVENT_EXEC as u32 {
+            if let Some(t) = trace.as_mut() {
+                t.on_exec(pid);
+            }
+            stop_pending = None;
+            cont(pid, 0);
+            continue;
+        }
         if sig == libc::SIGTRAP {
             if !options_done && pid == main_guest {
-                // Trace forks/clones from now on (grandchildren traps).
-                unsafe {
-                    libc::ptrace(
-                        libc::PTRACE_SETOPTIONS,
-                        pid,
-                        core::ptr::null_mut::<c_void>(),
-                        (libc::PTRACE_O_TRACECLONE
-                            | libc::PTRACE_O_TRACEFORK
-                            | libc::PTRACE_O_TRACEVFORK) as *mut c_void,
-                    )
-                };
+                if let Some(t) = trace.as_mut() {
+                    t.ensure_options(pid);
+                } else {
+                    // Trace forks/clones from now on (grandchildren traps).
+                    unsafe {
+                        libc::ptrace(
+                            libc::PTRACE_SETOPTIONS,
+                            pid,
+                            core::ptr::null_mut::<c_void>(),
+                            (libc::PTRACE_O_TRACECLONE
+                                | libc::PTRACE_O_TRACEFORK
+                                | libc::PTRACE_O_TRACEVFORK) as *mut c_void,
+                        )
+                    };
+                }
                 options_done = true;
+            }
+            if let Some(t) = trace.as_mut() {
+                t.ensure_scratch(pid);
             }
             stop_pending = None;
             cont(pid, 0);
@@ -555,6 +589,14 @@ fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
                 cont(pid, sig);
             }
             continue;
+        }
+        if sig == libc::SIGSTOP && pid == main_guest && !options_done {
+            if let Some(t) = trace.as_mut() {
+                t.ensure_options(pid);
+                options_done = true;
+                cont(pid, 0);
+                continue;
+            }
         }
         if sig == libc::SIGSTOP
             || sig == libc::SIGTSTP
@@ -689,9 +731,9 @@ fn sup_wait_plain(main_guest: i32) -> i32 {
     }
 }
 
-fn sup_wait(guest: i32, traced: bool, debug: bool) -> i32 {
+fn sup_wait(guest: i32, traced: bool, debug: bool, trace: Option<crate::engine_trace::TraceCtx>) -> i32 {
     if traced {
-        sup_wait_traced(guest, debug)
+        sup_wait_traced(guest, debug, trace)
     } else {
         sup_wait_plain(guest)
     }
@@ -707,6 +749,7 @@ pub async fn spawn_supervised(
     cwd_host: &Path,
     seccomp: &SeccompProfileName,
     native: Option<crate::native_loader::NativeRequest>,
+    trace: Option<crate::engine_trace::TraceConfig>,
 ) -> Result<i32> {
     use std::ffi::CString;
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -816,6 +859,8 @@ pub async fn spawn_supervised(
             // ---- supervisor process (single-threaded from here) ----
             sup_install_handlers();
             let mut attempt_native = native.is_some();
+            let trace_enabled = trace.is_some();
+            let mut trace_ctx = trace.map(crate::engine_trace::TraceCtx::new);
             let code = loop {
                 let guest = unsafe { libc::fork() };
                 if guest == 0 {
@@ -837,7 +882,24 @@ pub async fn spawn_supervised(
                         libc::chdir(cwd_c.as_ptr());
                     }
                     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
-                    if let Some(prog) = &seccomp_prog {
+                    if trace_enabled {
+                        let r = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+                        if r != 0 {
+                            sup_write("rustoot: trace: PR_SET_NO_NEW_PRIVS failed\n");
+                            unsafe { libc::_exit(125) };
+                        }
+                        // Stop once so the supervisor can enable
+                        // PTRACE_O_TRACESECCOMP before execve is
+                        // filtered. Without this the first filtered
+                        // execve would become SIGSYS.
+                        unsafe { libc::raise(libc::SIGSTOP) };
+                        if let Err(e) = crate::engine_trace::install_filter() {
+                            let mut buf = String::from("rustoot: trace filter install failed: ");
+                            buf.push_str(&format!("{e}\n"));
+                            sup_write(&buf);
+                            unsafe { libc::_exit(125) };
+                        }
+                    } else if let Some(prog) = &seccomp_prog {
                         let r = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
                         if r != 0 {
                             if strict {
@@ -890,7 +952,7 @@ pub async fn spawn_supervised(
                 let mut byte = [0u8; 1];
                 let n = unsafe { libc::read(sync_fds[0], byte.as_mut_ptr() as *mut c_void, 1) };
                 let traced = n == 1 && byte[0] == b'T';
-                let c = sup_wait(guest, traced, debug);
+                let c = sup_wait(guest, traced, debug, trace_ctx.take());
                 if attempt_native && c == 125 {
                     // Native loader pre-jump failure? Respawn via interp.
                     let mut pfd = libc::pollfd {
@@ -906,6 +968,7 @@ pub async fn spawn_supervised(
                         is_err = nr == 1 && eb[0] == b'E';
                     }
                     if is_err {
+                        sup_write("rustoot: native loader declined, using interp\n");
                         attempt_native = false;
                         continue;
                     }

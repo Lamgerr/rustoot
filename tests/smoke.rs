@@ -127,3 +127,100 @@ fn install_list_path_snapshot_remove_lifecycle() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+fn copy_with_libs(src_root: &Path, host_bin: &Path, guest: &str) {
+    let dest = src_root.join(guest.trim_start_matches('/'));
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::copy(host_bin, &dest).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let Ok(out) = Command::new("ldd").arg(host_bin).output() else { return };
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let line = line.trim();
+        let dep = if let Some((_, rest)) = line.split_once("=>") {
+            rest.split_whitespace().next().unwrap_or("")
+        } else if line.starts_with('/') {
+            line.split_whitespace().next().unwrap_or("")
+        } else {
+            ""
+        };
+        if dep.is_empty() || !Path::new(dep).exists() {
+            continue;
+        }
+        let d = src_root.join(dep.trim_start_matches('/'));
+        if let Some(parent) = d.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let _ = std::fs::copy(dep, &d);
+    }
+}
+
+fn make_exec_rootfs_archive(base: &Path) -> PathBuf {
+    let src = base.join("exec-src");
+    std::fs::create_dir_all(src.join("bin")).unwrap();
+    std::fs::create_dir_all(src.join("etc")).unwrap();
+    std::fs::create_dir_all(src.join("tmp")).unwrap();
+    std::fs::write(src.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n").unwrap();
+    std::fs::write(src.join("etc/group"), "root:x:0:\n").unwrap();
+    for (host, guest) in [("/bin/true", "/bin/true"), ("/bin/sh", "/bin/sh"), ("/bin/echo", "/bin/echo")] {
+        if Path::new(host).exists() {
+            copy_with_libs(&src, Path::new(host), guest);
+        }
+    }
+    let archive = base.join("exec-rootfs.tar.gz");
+    let f = std::fs::File::create(&archive).unwrap();
+    let gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+    let mut builder = tar::Builder::new(gz);
+    builder.append_dir_all(".", &src).unwrap();
+    builder.finish().unwrap();
+    archive
+}
+
+#[test]
+fn guest_sh_via_shim_exits_zero() {
+    let base = std::env::temp_dir().join(format!("rustoot-exec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let data_dir = base.join("data");
+    let archive = make_exec_rootfs_archive(&base);
+    let dd = format!("--data-dir={}", data_dir.display());
+    let archive_s = archive.display().to_string();
+
+    // The debug test binary lives in target/debug; the shim is a
+    // cdylib built next to it only in release. Skip when it was not
+    // built (CI builds it explicitly before this test).
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_rustoot"));
+    let shim = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("release/librustoot_shim.so"));
+    let Some(shim) = shim.filter(|p| p.exists()) else {
+        eprintln!("skipping guest_sh_via_shim_exits_zero: release shim not built");
+        return;
+    };
+
+    let out = run(rustoot().arg(&dd).args(["install", "execbox", "--from-file", &archive_s]));
+    assert!(out.status.success(), "install failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = run(rustoot()
+        .arg(&dd)
+        .env("RUSTOOT_FORCE_LOADER", "1")
+        .env("RUSTOOT_LOADER", "interp")
+        .env("RUSTOOT_SHIM", &shim)
+        .args(["run", "execbox", "--", "/bin/true"]));
+    assert!(out.status.success(), "guest /bin/true via shim failed: {}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+
+    let out = run(rustoot()
+        .arg(&dd)
+        .env("RUSTOOT_FORCE_LOADER", "1")
+        .env("RUSTOOT_LOADER", "interp")
+        .env("RUSTOOT_SHIM", &shim)
+        .args(["run", "execbox", "--", "/bin/sh", "-c", "echo SHIM_OK"]));
+    assert!(out.status.success(), "guest /bin/sh via shim failed: {}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).contains("SHIM_OK"), "stdout: {}", stdout(&out));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

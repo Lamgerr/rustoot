@@ -1,0 +1,165 @@
+{
+  "distro": "debian",
+  "reps": 30,
+  "records": [
+    {
+      "workload": "true",
+      "mode": "interp",
+      "p50_ms": 3.36498,
+      "p95_ms": 3.7879099999999997,
+      "min_ms": 3.25754,
+      "peak_rss_kb": 5120,
+      "exit_code": 0,
+      "stops": 1
+    },
+    {
+      "workload": "sh_true",
+      "mode": "interp",
+      "p50_ms": 3.44841,
+      "p95_ms": 4.03942,
+      "min_ms": 3.3808000000000002,
+      "peak_rss_kb": 5120,
+      "exit_code": 0,
+      "stops": null
+    },
+    {
+      "workload": "find",
+      "mode": "interp",
+      "p50_ms": 29.543229,
+      "p95_ms": 30.695279,
+      "min_ms": 29.092209,
+      "peak_rss_kb": 5120,
+      "exit_code": 0,
+      "stops": null
+    },
+    {
+      "workload": "grep",
+      "mode": "interp",
+      "p50_ms": 42.903139,
+      "p95_ms": 48.679978999999996,
+      "min_ms": 42.247079,
+      "peak_rss_kb": 5120,
+      "exit_code": 0,
+      "stops": null
+    },
+    {
+      "workload": "tar",
+      "mode": "interp",
+      "p50_ms": 4.43906,
+      "p95_ms": 5.88234,
+      "min_ms": 4.28622,
+      "peak_rss_kb": 5120,
+      "exit_code": 0,
+      "stops": null
+    },
+    {
+      "workload": "true",
+      "mode": "native",
+      "p50_ms": 19.497488999999998,
+      "p95_ms": 20.613960000000002,
+      "min_ms": 18.4338,
+      "peak_rss_kb": 4992,
+      "exit_code": 0,
+      "stops": 2
+    },
+    {
+      "workload": "sh_true",
+      "mode": "native",
+      "p50_ms": 22.460469,
+      "p95_ms": 23.527798999999998,
+      "min_ms": 21.668069000000003,
+      "peak_rss_kb": 5120,
+      "exit_code": 139,
+      "stops": null
+    },
+    {
+      "workload": "find",
+      "mode": "native",
+      "p50_ms": 45.438459,
+      "p95_ms": 53.477208,
+      "min_ms": 44.293739,
+      "peak_rss_kb": 5120,
+      "exit_code": 139,
+      "stops": null
+    },
+    {
+      "workload": "grep",
+      "mode": "native",
+      "p50_ms": 28.32035,
+      "p95_ms": 30.283039000000002,
+      "min_ms": 27.461389999999998,
+      "peak_rss_kb": 5120,
+      "exit_code": 139,
+      "stops": null
+    },
+    {
+      "workload": "tar",
+      "mode": "native",
+      "p50_ms": 49.808448999999996,
+      "p95_ms": 54.452678999999996,
+      "min_ms": 48.445119,
+      "peak_rss_kb": 11172,
+      "exit_code": 139,
+      "stops": null
+    },
+    {
+      "workload": "true",
+      "mode": "trace",
+      "p50_ms": 3.35771,
+      "p95_ms": 3.63605,
+      "min_ms": 3.28875,
+      "peak_rss_kb": 4992,
+      "exit_code": 0,
+      "stops": 13
+    },
+    {
+      "workload": "sh_true",
+      "mode": "trace",
+      "p50_ms": 3.49302,
+      "p95_ms": 3.63911,
+      "min_ms": 3.4194400000000003,
+      "peak_rss_kb": 5120,
+      "exit_code": 0,
+      "stops": null
+    },
+    {
+      "workload": "find",
+      "mode": "trace",
+      "p50_ms": 99.341208,
+      "p95_ms": 108.031718,
+      "min_ms": 93.534408,
+      "peak_rss_kb": 5120,
+      "exit_code": 0,
+      "stops": null
+    },
+    {
+      "workload": "grep",
+      "mode": "trace",
+      "p50_ms": 112.759687,
+      "p95_ms": 124.064267,
+      "min_ms": 106.96219699999999,
+      "peak_rss_kb": 5120,
+      "exit_code": 0,
+      "stops": null
+    },
+    {
+      "workload": "tar",
+      "mode": "trace",
+      "p50_ms": 5.70838,
+      "p95_ms": 6.36223,
+      "min_ms": 5.617249,
+      "peak_rss_kb": 5120,
+      "exit_code": 0,
+      "stops": null
+    }
+  ],
+  "calibration": {
+    "ptrace_us_per_stop": 20.096153143468566,
+    "proot_acceleration": "not measured automatically; inspect the installed proot build"
+  },
+  "notes": [
+    "no --baseline-cmd supplied; no PRoot comparison was measured",
+    "RSS is ru_maxrss from wait4 and includes shell/manager overhead",
+    "this is a benchmark harness, not a security boundary"
+  ]
+}

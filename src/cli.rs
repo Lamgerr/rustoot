@@ -69,6 +69,8 @@ pub enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Benchmark rustoot modes against an optional external baseline.
+    Bench(BenchArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -117,6 +119,25 @@ pub enum ConfigAction {
         key: String,
         value: String,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    /// Installed distro to benchmark.
+    #[arg(long, default_value = "debian")]
+    pub distro: String,
+    /// Repetitions per workload/mode.
+    #[arg(long, default_value_t = 30)]
+    pub reps: usize,
+    /// Write the JSON result to this path (also printed to stdout).
+    #[arg(long, value_name = "PATH")]
+    pub json: Option<String>,
+    /// Optional external baseline command prefix, e.g. "proot-distro login debian --".
+    #[arg(long, value_name = "CMD")]
+    pub baseline_cmd: Option<String>,
+    /// Comma-separated modes: interp,native,trace,proot.
+    #[arg(long, default_value = "interp,native,trace")]
+    pub modes: String,
 }
 
 #[derive(Debug, Args)]

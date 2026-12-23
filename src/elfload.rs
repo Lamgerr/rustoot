@@ -15,6 +15,8 @@
 
 use crate::elfcheck;
 use anyhow::{Context, Result};
+use memmap2::Mmap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,16 +247,17 @@ fn plan_guest(rootfs: &Path, guest_prog: &str, argv: &[String]) -> Result<ExecPl
         );
     }
     // goblin needs the dynamic string table, which can sit well past
-    // the first 64 KiB (busybox does) - read the whole file (capped).
-    let bytes = {
-        let md = std::fs::metadata(&host_prog)
-            .with_context(|| format!("loader: stat {}", host_prog.display()))?;
-        if md.len() > 64 * 1024 * 1024 {
-            anyhow::bail!("loader: {} is implausibly large ({} bytes)", host_prog.display(), md.len());
-        }
-        std::fs::read(&host_prog)
-            .with_context(|| format!("loader: reading {}", host_prog.display()))?
-    };
+    // the first 64 KiB (busybox does). Map the file instead of copying it.
+    let md = std::fs::metadata(&host_prog)
+        .with_context(|| format!("loader: stat {}", host_prog.display()))?;
+    if md.len() > 64 * 1024 * 1024 {
+        anyhow::bail!("loader: {} is implausibly large ({} bytes)", host_prog.display(), md.len());
+    }
+    let file = File::open(&host_prog)
+        .with_context(|| format!("loader: opening {}", host_prog.display()))?;
+    let mmap = unsafe { Mmap::map(&file) }
+        .with_context(|| format!("loader: mapping {}", host_prog.display()))?;
+    let bytes: &[u8] = &mmap;
 
     // Script?
     if bytes.starts_with(b"#!") {

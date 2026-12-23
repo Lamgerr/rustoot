@@ -282,6 +282,14 @@ fn rootfs() -> &'static str {
     V.get_or_init(|| env_get("RUSTOOT_ROOTFS").unwrap_or_default())
 }
 
+fn root_prefix() -> &'static str {
+    static V: OnceString = OnceString::new();
+    V.get_or_init(|| {
+        let r = rootfs();
+        if r.is_empty() { String::new() } else { format!("{r}/") }
+    })
+}
+
 fn host_home() -> &'static str {
     static V: OnceString = OnceString::new();
     V.get_or_init(|| env_get("RUSTOOT_HOST_HOME").unwrap_or_default())
@@ -327,23 +335,71 @@ fn normalize_guest(path: &str, _cwd: &str) -> String {
     }
 }
 
-fn logical_cwd() -> String {
-    // Environment-backed (no TLS in no_std): chdir updates it via
-    // setenv, exec'd children inherit it. Multithreaded guests share
-    // one cwd per process on Linux anyway (FS-level), so env is the
-    // faithful model here.
-    match env_get("RUSTOOT_GUEST_CWD") {
-        Some(c) if !c.is_empty() => normalize_guest(&c, "/"),
-        _ => "/".to_string(),
+static CWD_LOCK: AtomicBool = AtomicBool::new(false);
+static mut CWD_BUF: [u8; 4096] = [0; 4096];
+static CWD_LEN: AtomicUsize = AtomicUsize::new(0);
+static CWD_READY: AtomicBool = AtomicBool::new(false);
+
+fn cwd_lock() {
+    while CWD_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
     }
 }
 
-fn set_logical_cwd(g: &str) {
-    unsafe {
-        let k = CString::new("RUSTOOT_GUEST_CWD").unwrap();
-        let v = CString::new(g).unwrap();
-        libc::setenv(k.as_ptr(), v.as_ptr(), 1);
+fn cwd_unlock() {
+    CWD_LOCK.store(false, Ordering::Release);
+}
+
+fn cwd_snapshot(out: &mut [u8]) -> usize {
+    if !CWD_READY.load(Ordering::Acquire) {
+        cwd_lock();
+        if !CWD_READY.load(Ordering::Relaxed) {
+            let c = env_get("RUSTOOT_GUEST_CWD")
+                .filter(|c| !c.is_empty())
+                .map(|c| normalize_guest(&c, "/"))
+                .unwrap_or_else(|| "/".to_string());
+            let b = c.as_bytes();
+            let n = b.len().min(unsafe { CWD_BUF.len() });
+            unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), CWD_BUF.as_mut_ptr(), n) };
+            CWD_LEN.store(n, Ordering::Relaxed);
+            CWD_READY.store(true, Ordering::Release);
+        }
+        cwd_unlock();
     }
+    let n = CWD_LEN.load(Ordering::Acquire).min(out.len());
+    unsafe { core::ptr::copy_nonoverlapping(CWD_BUF.as_ptr(), out.as_mut_ptr(), n) };
+    n
+}
+
+fn logical_cwd() -> String {
+    // Process-wide cache, not TLS: Linux cwd is per-process and shared
+    // by threads. chdir updates this buffer without setenv on every call.
+    let mut buf = [0u8; 4096];
+    let n = cwd_snapshot(&mut buf);
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+fn set_logical_cwd(g: &str) {
+    let g = normalize_guest(g, "/");
+    let b = g.as_bytes();
+    cwd_lock();
+    let n = b.len().min(unsafe { CWD_BUF.len() });
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), CWD_BUF.as_mut_ptr(), n) };
+    CWD_LEN.store(n, Ordering::Relaxed);
+    CWD_READY.store(true, Ordering::Release);
+    cwd_unlock();
+}
+
+/// Export the cached cwd once before execve so children inherit it.
+unsafe fn export_logical_cwd_env() {
+    let mut buf = [0u8; 4096];
+    let n = cwd_snapshot(&mut buf);
+    let Ok(v) = CString::new(&buf[..n]) else { return };
+    let k = CString::new("RUSTOOT_GUEST_CWD").unwrap();
+    libc::setenv(k.as_ptr(), v.as_ptr(), 1);
 }
 
 /// Resolve a possibly-relative guest path to a normalized guest
@@ -390,7 +446,7 @@ fn to_host(guest_abs_path: &str) -> String {
     if root.is_empty() {
         return guest_abs_path.to_string();
     }
-    if guest_abs_path == root || guest_abs_path.starts_with(&format!("{root}/")) {
+    if guest_abs_path == root || guest_abs_path.starts_with(root_prefix()) {
         return guest_abs_path.to_string();
     }
     // /root/host-home is bound to the real $HOME on the host.
@@ -426,7 +482,7 @@ fn resolve_final_host(host: &str) -> String {
             None => break,
         };
         let next = if target.starts_with('/') {
-            if !root.is_empty() && (target == root || target.starts_with(&format!("{root}/"))) {
+            if !root.is_empty() && (target == root || target.starts_with(root_prefix())) {
                 target
             } else if root.is_empty() {
                 target
@@ -1501,6 +1557,7 @@ unsafe fn execve_translated(
     argv: *const *const c_char,
     envp: *const *const c_char,
 ) -> c_int {
+    export_logical_cwd_env();
     let root = rootfs().to_string();
     let guest_abs_path = guest_abs(guest_path, libc::AT_FDCWD);
     let host_path = resolve_final_host(&to_host(&guest_abs_path));

@@ -52,22 +52,57 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
         cmd_env.push(("RUSTOOT_HOST_HOME".into(), home));
     }
 
-    // Mode selection: native custom linker for glibc guests (with
-    // interp-exec fallback inside the supervisor on pre-jump
-    // failure); interp-exec for musl guests and static binaries.
+    // Mode selection: interp+shim (guest ld.so) is the default: broad
+    // compatibility and ~zero per-syscall ptrace stops.
+    // RUSTOOT_LOADER=native opts into the experimental custom loader.
+    // RUSTOOT_LOADER=trace selects the selective seccomp-TRACE engine.
     let loader_env = std::env::var("RUSTOOT_LOADER").unwrap_or_default();
+    let trace_mode = loader_env == "trace";
     let is_musl = is_musl_plan(&plan);
     let want_native = !is_musl
         && !matches!(plan.kind, PlanKind::Static)
-        && loader_env != "interp";
+        && loader_env == "native";
     let mut native_req: Option<crate::native_loader::NativeRequest> = None;
+    let mut trace_cfg: Option<crate::engine_trace::TraceConfig> = None;
 
     match &plan.kind {
         PlanKind::Static => {
-            // No ld.so, no shim: exec the host path directly.
+            // No ld.so, no shim: exec the host path directly. Static
+            // path translation requires the trace engine.
+            if trace_mode {
+                trace_cfg = Some(crate::engine_trace::TraceConfig {
+                    rootfs: req.rootfs_host.clone(),
+                    guest_cwd: req.guest_cwd.clone(),
+                });
+            } else {
+                eprintln!("rustoot: static binary runs without path translation; use RUSTOOT_LOADER=trace (Phase E)");
+            }
             remove_keys(&mut cmd_env, &["LD_PRELOAD", "LD_LIBRARY_PATH"]);
         }
         PlanKind::Dynamic { .. } | PlanKind::Script { .. } => {
+            if trace_mode {
+                remove_keys(&mut cmd_env, &["LD_PRELOAD"]);
+                let mut lib_dirs: Vec<PathBuf> = plan.lib_dirs_host.clone();
+                if let PlanKind::Dynamic { resolved_libs, .. } = &plan.kind {
+                    for lib in resolved_libs {
+                        if let Some(parent) = lib.parent() {
+                            if !lib_dirs.contains(&parent.to_path_buf()) {
+                                lib_dirs.push(parent.to_path_buf());
+                            }
+                        }
+                    }
+                }
+                let ld_path = lib_dirs
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(":");
+                cmd_env.push(("LD_LIBRARY_PATH".into(), ld_path));
+                trace_cfg = Some(crate::engine_trace::TraceConfig {
+                    rootfs: req.rootfs_host.clone(),
+                    guest_cwd: req.guest_cwd.clone(),
+                });
+            } else {
             let shim = elfload::find_shim().ok_or_else(|| anyhow::anyhow!(shim_required_error()))?;
             if want_native {
                 // Native loader maps the shim itself as a preload
@@ -128,6 +163,7 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
                     .join(":");
                 cmd_env.push(("LD_LIBRARY_PATH".into(), ld_path));
             }
+            }
         }
     }
 
@@ -139,7 +175,7 @@ pub async fn run_loader(req: &RunRequest, env: &[(String, String)]) -> Result<i3
     if let Some(nr) = &native_req {
         eprintln!("[engine_loader] native_req.argv = {:?}, guest_prog = {:?}", nr.argv, nr.guest_prog);
     }
-    crate::engine::spawn_supervised(&plan.host_program, &plan.argv, &cmd_env, &cwd_host, &req.seccomp, native_req).await
+    crate::engine::spawn_supervised(&plan.host_program, &plan.argv, &cmd_env, &cwd_host, &req.seccomp, native_req, trace_cfg).await
 }
 
 

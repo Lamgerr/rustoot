@@ -20,9 +20,11 @@ mod distro;
 mod doctor;
 mod elfcheck;
 mod binds;
+mod bench;
 mod elfload;
 mod engine;
 mod engine_loader;
+mod engine_trace;
 mod native_loader;
 mod engine_mounts;
 mod engine_namespace;
@@ -83,6 +85,7 @@ async fn real_main() -> Result<i32> {
             cmd_path(&paths, &distro, &guest_path, rebuild)
         }
         Command::Config { action } => cmd_config(&paths, &cfg, action),
+        Command::Bench(a) => crate::bench::run(&a),
     }
 }
 
