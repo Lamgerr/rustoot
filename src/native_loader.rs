@@ -579,9 +579,6 @@ unsafe fn jump_to(entry: usize, sp: usize, argc: i32, argv: usize, envp: usize) 
 }
 
 #[cfg(target_arch = "aarch64")]
-global_asm!(include_str!("set_tp.S"));
-
-#[cfg(target_arch = "aarch64")]
 fn set_tp(tp: usize) {
     unsafe { rustoot_set_tp(tp) }
 }

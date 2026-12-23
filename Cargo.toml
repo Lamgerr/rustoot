@@ -46,3 +46,6 @@ panic = "abort"
 
 [profile.dev]
 debug = true
+
+[build-dependencies]
+cc = "1"
