@@ -102,8 +102,32 @@ pub unsafe extern "C" fn rust_eh_personality() -> u32 {
 }
 
 #[panic_handler]
-fn shim_panic(_info: &core::panic::PanicInfo) -> ! {
-    unsafe { libc::abort() }
+fn shim_panic(info: &core::panic::PanicInfo) -> ! {
+    // Allocation-free panic reporting (stack buffer + fd write).
+    struct StackBuf {
+        buf: [u8; 512],
+        n: usize,
+    }
+    impl core::fmt::Write for StackBuf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for b in s.bytes() {
+                if self.n < self.buf.len() {
+                    self.buf[self.n] = b;
+                    self.n += 1;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut sb = StackBuf { buf: [0; 512], n: 0 };
+    let _ = core::fmt::Write::write_fmt(
+        &mut sb,
+        format_args!("rustoot-shim PANIC: {info}\n"),
+    );
+    unsafe {
+        libc::write(2, sb.buf.as_ptr() as *const c_void, sb.n);
+        libc::abort();
+    }
 }
 
 struct LibcAlloc;
@@ -1919,6 +1943,11 @@ fn fill_static_pw(e: &PwEntry) -> *mut Passwd {
         let mut put = |s: &str, storage: &mut [u8; 4096], off: &mut usize| -> *const c_char {
             let bytes = s.as_bytes();
             let start = *off;
+            if start + bytes.len() + 1 > storage.len() {
+                // Truncated (empty) field instead of panicking.
+                storage[start] = 0;
+                return storage.as_ptr().add(start) as *const c_char;
+            }
             storage[start..start + bytes.len()].copy_from_slice(bytes);
             storage[start + bytes.len()] = 0;
             *off += bytes.len() + 1;
