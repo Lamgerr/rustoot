@@ -1164,8 +1164,13 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         unsafe {
             if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
                 let addr = *(info.add(4) as *const usize);
-                let pc = (*(ctx as *mut libc::ucontext_t)).uc_mcontext.pc;
-                eprintln!("[native] SIGSEGV si_addr={:#x} pc={:#x}", addr, pc);
+                let words = ctx as *const u64;
+                eprintln!("[native] SIGSEGV si_addr={:#x}", addr);
+                let mut i = 0usize;
+                while i < 48 {
+                    eprintln!("[native] ctx+{}: {:#x}", i * 8, unsafe { *words.add(i) });
+                    i += 1;
+                }
             }
             unsafe { libc::_exit(139) };
         }
