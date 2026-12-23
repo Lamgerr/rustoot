@@ -1,9 +1,9 @@
 # Rustoot
 
 Rootless Linux environment engine for Android (Termux) — the alternative
-to proot. Rustoot installs distro root filesystems (Debian, Ubuntu,
+to proot. Rustoot installs distro root filesystems (Debian (OCI registry pull, digest-verified), Ubuntu,
 Alpine, Arch Linux ARM, or any local tarball) and runs programs inside
-them **without ptrace and without invoking proot**.
+them **without proot** (no ptrace path translation).
 
 ```
 rustoot install alpine
@@ -22,7 +22,7 @@ failure, and `CONCEPT.md` for the design history.
 | Engine | Mechanism | When |
 | :--- | :--- | :--- |
 | **Namespace** | `clone()`/`unshare()` user+mount+pid+uts+ipc(+net), `pivot_root`, OverlayFS, seccomp-bpf | Rooted devices, desktop Linux, permissive kernels |
-| **Userspace loader** (default on stock Android) | goblin ELF analysis + DT_NEEDED resolution, guest interpreter exec, `LD_PRELOAD=librustoot_shim.so` path translation in guest libc, faked uid/gid | Stock Android (kernel 4.19+): ordinary userspace process, no ptrace, no namespaces required |
+| **Userspace loader** (default on stock Android) | goblin ELF analysis + DT_NEEDED resolution, guest interpreter exec, `LD_PRELOAD=librustoot_shim.so` path translation in guest libc (raw-syscall based), faked uid/gid | Stock Android (kernel 4.19+): ordinary userspace process, no namespaces required. `ptrace` is used only by the supervisor to skip the 4 syscalls Android's filter traps at glibc startup (`set_robust_list`, `rseq`, `clone3`, `openat2`) — never for path translation |
 
 The loader resolves every needed library inside the rootfs *before*
 spawn (missing library = clear error listing what was searched), then
@@ -67,6 +67,10 @@ Run `rustoot doctor` for the live table on your device.
   uid/gid/`getpwuid` guest-side (like `fakechroot`).
 - The guest ld.so's own loading bypasses preloads by design — that is
   why rustoot resolves `DT_NEEDED` ahead of time via `LD_LIBRARY_PATH`.
+- Android's seccomp policy traps `set_robust_list`/`rseq`/`clone3`/
+  `openat2` with SIGSYS; glibc dies on them at startup (musl doesn't
+  call them). The loader supervisor ptrace-skips exactly those four
+  (fabricated return / `-ENOSYS` fallback) and nothing else.
 
 ## Commands
 

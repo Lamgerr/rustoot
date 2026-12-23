@@ -1579,6 +1579,49 @@ pub unsafe extern "C" fn getresgid(rgid: *mut u32, egid: *mut u32, sgid: *mut u3
 // Privilege drops to anything other than the faked identity are
 // absorbed: the process really runs as the host uid, and the guest
 // asked for the faked one. Returning success mirrors fakechroot.
+#[no_mangle]
+pub unsafe extern "C" fn getgroups(size: c_int, list: *mut u32) -> c_int {
+    let gid = guest_gid();
+    if list.is_null() || size == 0 {
+        return 1;
+    }
+    if size < 1 {
+        set_errno(libc::EINVAL);
+        return -1;
+    }
+    unsafe { *list = gid };
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn setgroups(_size: c_int, _list: *const u32) -> c_int {
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getgrouplist(
+    _name: *const c_char,
+    base_gid: u32,
+    groups: *mut u32,
+    ngroups: *mut c_int,
+) -> c_int {
+    if ngroups.is_null() {
+        return -1;
+    }
+    unsafe {
+        if *ngroups < 1 {
+            *ngroups = 1;
+            return -1;
+        }
+        if !groups.is_null() {
+            *groups = guest_gid();
+        }
+        let _ = base_gid;
+        *ngroups = 1;
+    }
+    1
+}
+
 macro_rules! setid_noop {
     ($export:ident, $realname:literal) => {
         #[no_mangle]

@@ -226,19 +226,102 @@ pub async fn execute(req: RunRequest, cfg: &Config) -> Result<i32> {
 /// probe-style calls glibc falls back from). No syscall tracing, no
 /// path translation here - that remains the shim's job. Overhead is
 /// one stop per trapped call, typically a handful per process.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn wait_traced(pid: i32) -> i32 {
+// ---------------------------------------------------------------------------
+// Dedicated supervisor process + trap-skipper
+//
+// spawn_supervised forks a single-purpose supervisor process. The
+// supervisor forks the guest (TRACEME), then owns the wait loop:
+//  - trapped startup syscalls (Android filter SIGSYS: set_robust_list,
+//    rseq, clone3, openat2) are skipped in registers with a fabricated
+//    return - the ONLY ptrace use; no path translation happens here;
+//  - signals forwarded by rustoot land on the supervisor, which
+//    forwards them to the guest and resumes waiting;
+//  - the guest exit code returns over a pipe (no waitpid races with
+//    the tokio runtime's own child handling in the parent).
+// Between fork and exec the guest child only issues raw syscalls
+// (no allocation), as a forked child of a multithreaded parent must.
+// ---------------------------------------------------------------------------
+
+static SUP_PENDING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn sup_record(sig: libc::c_int) {
+    SUP_PENDING.store(sig, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn sup_install_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = sup_record as usize;
+        sa.sa_flags = 0; // no SA_RESTART: waitpid must EINTR for forwarding
+        libc::sigemptyset(&mut sa.sa_mask);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+fn sup_write(s: &str) {
+    unsafe {
+        libc::write(2, s.as_ptr() as *const libc::c_void, s.len());
+    }
+}
+
+fn sup_log_dec(prefix: &str, v: i64) {
+    // Allocation-free decimal formatting into a stack buffer.
+    let mut buf = [0u8; 128];
+    let mut n = 0usize;
+    for b in prefix.bytes() {
+        buf[n] = b;
+        n += 1;
+    }
+    let neg = v < 0;
+    let mut uv = if neg { (-v) as u64 } else { v as u64 };
+    if neg {
+        buf[n] = b'-';
+        n += 1;
+    }
+    let mut tmp = [0u8; 20];
+    let mut tn = 0usize;
+    if uv == 0 {
+        tmp[0] = b'0';
+        tn = 1;
+    } else {
+        while uv > 0 {
+            tmp[tn] = b'0' + (uv % 10) as u8;
+            tn += 1;
+            uv /= 10;
+        }
+    }
+    for i in (0..tn).rev() {
+        buf[n] = tmp[i];
+        n += 1;
+    }
+    buf[n] = b'\n';
+    n += 1;
+    unsafe {
+        libc::write(2, buf.as_ptr() as *const libc::c_void, n);
+    }
+}
+
+/// Supervisor wait loop. Runs in the forked supervisor process.
+/// Returns the guest exit code (128+sig when signalled).
+fn sup_wait(guest: i32, traced: bool, debug: bool) -> i32 {
     use std::os::raw::c_void;
-    let debug = std::env::var_os("RUSTOOT_TRACE_DEBUG").is_some();
     let mut stop_pending: Option<i32> = None;
     loop {
         let mut status: libc::c_int = 0;
-        let w = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
+        let flags = if traced { libc::WUNTRACED } else { 0 };
+        let w = unsafe { libc::waitpid(guest, &mut status, flags) };
         if w < 0 {
-            match std::io::Error::last_os_error().raw_os_error() {
-                Some(libc::EINTR) => continue,
-                _ => return 1,
+            let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if e == libc::EINTR {
+                let sig = SUP_PENDING.swap(0, std::sync::atomic::Ordering::SeqCst);
+                if sig != 0 {
+                    unsafe { libc::kill(guest, sig) };
+                }
+                continue;
             }
+            return 1;
         }
         if unsafe { libc::WIFEXITED(status) } {
             return unsafe { libc::WEXITSTATUS(status) };
@@ -251,20 +334,33 @@ fn wait_traced(pid: i32) -> i32 {
         }
         let sig = unsafe { libc::WSTOPSIG(status) };
         if debug {
-            eprintln!("[trace] stop sig={sig}");
+            sup_log_dec("[trace] stop sig=", sig as i64);
+        }
+        if !traced {
+            // Should not happen without TRACEME (no WUNTRACED), but
+            // never leave a stopped child wedged.
+            unsafe { libc::kill(guest, libc::SIGCONT) };
+            continue;
         }
         if sig == libc::SIGSYS {
-            // Read registers, fake the return, skip the syscall insn.
             #[repr(C)]
-            struct Regs { v: [u64; 34] }
+            struct Regs {
+                v: [u64; 34],
+            }
             let mut regs = Regs { v: [0; 34] };
             let mut iov = libc::iovec {
                 iov_base: &mut regs as *mut Regs as *mut c_void,
                 iov_len: core::mem::size_of::<Regs>(),
             };
             let get = unsafe {
-                libc::ptrace(libc::PTRACE_GETREGSET, pid as libc::pid_t, 1usize as *mut c_void, &mut iov as *mut libc::iovec as *mut c_void)
+                libc::ptrace(
+                    libc::PTRACE_GETREGSET,
+                    guest as libc::pid_t,
+                    1usize as *mut c_void,
+                    &mut iov as *mut libc::iovec as *mut c_void,
+                )
             };
+            let mut handled = false;
             if get == 0 {
                 #[cfg(target_arch = "aarch64")]
                 let (nr_i, ret_i, pc_i) = (8usize, 0usize, 32usize);
@@ -274,12 +370,12 @@ fn wait_traced(pid: i32) -> i32 {
                 let (nr_i, ret_i, pc_i) = (8usize, 0usize, 32usize);
                 let nr = regs.v[nr_i] as i64;
                 let fake: Option<u64> = match nr {
-                    283 => Some(0),                    // set_robust_list
-                    293 | 435 | 437 => Some((-38i64) as u64), // rseq/clone3/openat2 -> ENOSYS
+                    283 => Some(0),
+                    293 | 435 | 437 => Some((-38i64) as u64),
                     _ => None,
                 };
                 if debug {
-                    eprintln!("[trace] SIGSYS nr={nr} fake={fake:?} get={get}");
+                    sup_log_dec("[trace] SIGSYS nr=", nr);
                 }
                 if let Some(f) = fake {
                     regs.v[ret_i] = f;
@@ -289,52 +385,94 @@ fn wait_traced(pid: i32) -> i32 {
                         iov_len: core::mem::size_of::<Regs>(),
                     };
                     let setr = unsafe {
-                        libc::ptrace(libc::PTRACE_SETREGSET, pid as libc::pid_t, 1usize as *mut c_void, &mut iov2 as *mut libc::iovec as *mut c_void)
+                        libc::ptrace(
+                            libc::PTRACE_SETREGSET,
+                            guest as libc::pid_t,
+                            1usize as *mut c_void,
+                            &mut iov2 as *mut libc::iovec as *mut c_void,
+                        )
                     };
-                    if setr != 0 {
-                        // Register write failed: delivering SIGSYS (die)
-                        // beats re-trapping forever.
-                        if debug {
-                            eprintln!("[trace] SETREGSET failed");
-                        }
-                        unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), sig as *mut c_void) };
-                        continue;
+                    if setr == 0 {
+                        handled = true;
                     }
-                    stop_pending = None;
-                    unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), core::ptr::null_mut::<c_void>()) };
-                    continue;
                 }
             }
-            // Unknown trap: deliver SIGSYS (process dies as it would untraced).
-            unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), sig as *mut c_void) };
+            stop_pending = None;
+            if handled {
+                unsafe {
+                    libc::ptrace(
+                        libc::PTRACE_CONT,
+                        guest as libc::pid_t,
+                        core::ptr::null_mut::<c_void>(),
+                        core::ptr::null_mut::<c_void>(),
+                    )
+                };
+            } else {
+                // Unknown trap: deliver SIGSYS (dies as untraced would).
+                unsafe {
+                    libc::ptrace(
+                        libc::PTRACE_CONT,
+                        guest as libc::pid_t,
+                        core::ptr::null_mut::<c_void>(),
+                        sig as *mut c_void,
+                    )
+                };
+            }
         } else if sig == libc::SIGTRAP {
-            // Exec trap / breakpoint: suppress and continue.
-            unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), core::ptr::null_mut::<c_void>()) };
-        } else if sig == libc::SIGSTOP || sig == libc::SIGTSTP || sig == libc::SIGTTIN || sig == libc::SIGTTOU {
-            // Group-stop: first report injects the stop signal, the
-            // second (group-stop complete) continues with 0 and parks
-            // in waitpid until SIGCONT - no busy loop.
+            stop_pending = None;
+            unsafe {
+                libc::ptrace(
+                    libc::PTRACE_CONT,
+                    guest as libc::pid_t,
+                    core::ptr::null_mut::<c_void>(),
+                    core::ptr::null_mut::<c_void>(),
+                )
+            };
+        } else if sig == libc::SIGSTOP
+            || sig == libc::SIGTSTP
+            || sig == libc::SIGTTIN
+            || sig == libc::SIGTTOU
+        {
             if stop_pending == Some(sig) {
                 stop_pending = None;
-                unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), core::ptr::null_mut::<c_void>()) };
-                // Non-interactive guests have no shell to fg them;
-                // resume so tcsetattr-style stops don't wedge the run.
-                unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+                unsafe {
+                    libc::ptrace(
+                        libc::PTRACE_CONT,
+                        guest as libc::pid_t,
+                        core::ptr::null_mut::<c_void>(),
+                        core::ptr::null_mut::<c_void>(),
+                    );
+                    // Non-interactive guests have no shell to fg them.
+                    libc::kill(guest, libc::SIGCONT);
+                };
             } else {
                 stop_pending = Some(sig);
-                unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), sig as *mut c_void) };
+                unsafe {
+                    libc::ptrace(
+                        libc::PTRACE_CONT,
+                        guest as libc::pid_t,
+                        core::ptr::null_mut::<c_void>(),
+                        sig as *mut c_void,
+                    )
+                };
             }
         } else {
-            unsafe { libc::ptrace(libc::PTRACE_CONT, pid as libc::pid_t, core::ptr::null_mut::<c_void>(), sig as *mut c_void) };
+            stop_pending = None;
+            unsafe {
+                libc::ptrace(
+                    libc::PTRACE_CONT,
+                    guest as libc::pid_t,
+                    core::ptr::null_mut::<c_void>(),
+                    sig as *mut c_void,
+                )
+            };
         }
     }
 }
 
-/// Spawn a child under the tokio supervisor with inherited stdio,
-/// signal forwarding, proxy-env passthrough, and (for the loader
-/// engine) the seccomp profile installed in the child via pre_exec.
-/// `program` is the host path to exec; `argv[0]` becomes the child's
-/// argv0 exactly (guest-path conventions handled by the caller).
+/// Spawn a guest under the dedicated supervisor process.
+/// `program` is the host path to exec; `argv[0]` is the child's argv0.
+/// Returns the guest exit code.
 pub async fn spawn_supervised(
     program: &Path,
     argv: &[String],
@@ -342,116 +480,50 @@ pub async fn spawn_supervised(
     cwd_host: &Path,
     seccomp: &SeccompProfileName,
 ) -> Result<i32> {
-    use std::os::unix::process::CommandExt;
+    use std::ffi::CString;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Arc;
 
-    let mut cmd = std::process::Command::new(program);
-    cmd.env_clear()
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .current_dir(cwd_host);
-    if !argv.is_empty() {
-        cmd.arg0(&argv[0]);
-        cmd.args(&argv[1..]);
-    }
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    // Host-side environment the guest legitimately inherits beyond the
-    // curated set (proxy settings for apt/curl inside the guest).
+    // Full environment (curated guest env + proxy passthrough).
+    let mut full_env: Vec<(String, String)> = env.to_vec();
     for var in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "NO_PROXY"] {
         if let Ok(v) = std::env::var(var) {
-            cmd.env(var, v);
+            full_env.push((var.to_string(), v));
         }
     }
 
-    // Trap-skipper: TRACEME in the child so the supervisor can skip
-    // Android-filter-trapped startup syscalls (see wait_traced).
-    // Result byte travels back over a pipe (pre_exec-safe write).
-    let (report_r, report_w) = {
-        let mut fds = [0i32; 2];
-        let r = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-        if r != 0 {
-            (-1, -1)
+    let prog_c = CString::new(program.as_os_str().as_encoded_bytes())
+        .map_err(|_| anyhow::anyhow!("program path contains NUL"))?;
+    let cwd_c = CString::new(cwd_host.as_os_str().as_encoded_bytes())
+        .map_err(|_| anyhow::anyhow!("cwd contains NUL"))?;
+    let argv_owned: Vec<CString> = argv
+        .iter()
+        .map(|a| CString::new(a.clone()).unwrap_or_default())
+        .collect();
+    let env_owned: Vec<CString> = full_env
+        .iter()
+        .map(|(k, v)| CString::new(format!("{k}={v}")).unwrap_or_default())
+        .collect();
+
+    let seccomp_prog: Option<seccompiler::BpfProgram> =
+        if matches!(seccomp, SeccompProfileName::Off) {
+            None
         } else {
-            (fds[0], fds[1])
-        }
-    };
-    let traced_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if report_w >= 0 {
-        let flag = traced_ok.clone();
-        // SAFETY: pre_exec child between fork and exec; only ptrace(2)
-        // and a pipe write(2) - both async-signal-safe.
-        unsafe {
-            cmd.pre_exec(move || {
-                let r = libc::ptrace(libc::PTRACE_TRACEME, 0, core::ptr::null_mut::<libc::c_void>(), core::ptr::null_mut::<libc::c_void>());
-                let ok = r == 0;
-                let byte: u8 = if ok { b'T' } else { b'F' };
-                libc::write(report_w, &byte as *const u8 as *const libc::c_void, 1);
-                libc::close(report_w);
-                let _ = flag;
-                Ok(())
-            });
-        }
-    }
+            Some(
+                crate::seccomp::build_program(seccomp)
+                    .map_err(|e| anyhow::anyhow!("seccomp build failed: {e}"))?,
+            )
+        };
+    let strict = matches!(seccomp, SeccompProfileName::Strict);
+    let debug = std::env::var_os("RUSTOOT_TRACE_DEBUG").is_some();
 
-    // Seccomp in the child (pre_exec): the BPF program is built in the
-    // parent; the closure only issues prctl+seccomp syscalls.
-    if !matches!(seccomp, SeccompProfileName::Off) {
-        let prog = crate::seccomp::build_program(seccomp)
-            .map_err(|e| anyhow::anyhow!("seccomp build failed: {e}"))?;
-        let strict = matches!(seccomp, SeccompProfileName::Strict);
-        let profile_name = seccomp.as_str().to_string();
-        // SAFETY: pre_exec runs in the forked child before exec. The
-        // closure captures only owned data (the BPF Vec) and performs
-        // syscalls plus one fd-2 write on the best-effort path.
-        unsafe {
-            cmd.pre_exec(move || {
-                let r = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-                if r != 0 {
-                    let e = std::io::Error::last_os_error();
-                    if strict {
-                        return Err(e);
-                    }
-                    warn_fd2(&format!("rustoot: warning: PR_SET_NO_NEW_PRIVS failed ({e}); seccomp profile '{profile_name}' not applied\n"));
-                    return Ok(());
-                }
-                match seccompiler::apply_filter(&prog) {
-                    Ok(()) => Ok(()),
-                    Err(e) => {
-                        if strict {
-                            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("seccomp install failed: {e}")))
-                        } else {
-                            warn_fd2(&format!("rustoot: warning: seccomp profile '{profile_name}' not applied: {e}\n"));
-                            Ok(())
-                        }
-                    }
-                }
-            });
-        }
-    }
+    let sup_pid = Arc::new(AtomicI32::new(0));
 
-    // std child (not tokio::process::Child): tokio's SIGCHLD driver
-    // competes for wait notifications and swallows ptrace stops.
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawning {}", program.display()))?;
-
-    let is_traced = if report_r >= 0 {
-        unsafe { libc::close(report_w) };
-        let mut b = [0u8; 1];
-        let n = unsafe { libc::read(report_r, b.as_mut_ptr() as *mut libc::c_void, 1) };
-        unsafe { libc::close(report_r) };
-        n == 1 && b[0] == b'T'
-    } else {
-        false
-    };
-    let _ = traced_ok;
-
+    // Signal forwarding -> supervisor pid (it forwards to the guest).
     #[cfg(unix)]
     let forward_handles: Vec<tokio::task::AbortHandle> = {
         let mut handles = Vec::new();
-        if let Some(pid) = Some(child.id() as i32) {
+        {
             use tokio::signal::unix::{signal, SignalKind};
             let kinds: [(SignalKind, i32); 4] = [
                 (SignalKind::interrupt(), libc::SIGINT),
@@ -461,10 +533,14 @@ pub async fn spawn_supervised(
             ];
             for (kind, signo) in kinds {
                 if let Ok(mut stream) = signal(kind) {
+                    let shared = sup_pid.clone();
                     handles.push(
                         tokio::spawn(async move {
                             while stream.recv().await.is_some() {
-                                unsafe { libc::kill(pid, signo) };
+                                let pid = shared.load(Ordering::SeqCst);
+                                if pid > 0 {
+                                    unsafe { libc::kill(pid, signo) };
+                                }
                             }
                         })
                         .abort_handle(),
@@ -477,43 +553,151 @@ pub async fn spawn_supervised(
     #[cfg(not(unix))]
     let forward_handles: Vec<tokio::task::AbortHandle> = Vec::new();
 
-    let child_pid = child.id() as i32;
-    let code = if is_traced {
-        match tokio::task::spawn_blocking(move || wait_traced(child_pid)).await {
-            Ok(code) => code,
-            Err(_) => 1,
+    let sup_for_blocking = sup_pid.clone();
+    let joined = tokio::task::spawn_blocking(move || -> i32 {
+        use std::os::raw::c_void;
+        // Pointers valid across fork (COW snapshot of this thread).
+        let argv_ptrs: Vec<*const libc::c_char> = argv_owned
+            .iter()
+            .map(|c| c.as_ptr())
+            .chain(core::iter::once(core::ptr::null()))
+            .collect();
+        let env_ptrs: Vec<*const libc::c_char> = env_owned
+            .iter()
+            .map(|c| c.as_ptr())
+            .chain(core::iter::once(core::ptr::null()))
+            .collect();
+
+        // Pipes: sync (guest -> supervisor traced byte),
+        // result (supervisor -> us guest exit code).
+        let mut sync_fds = [0i32; 2];
+        let mut res_fds = [0i32; 2];
+        if unsafe { libc::pipe2(sync_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0
+            || unsafe { libc::pipe2(res_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0
+        {
+            return 1;
         }
-    } else {
-        match tokio::task::spawn_blocking(move || child.wait()).await {
-            Ok(Ok(status)) => match status.code() {
-                Some(c) => c,
-                None => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::process::ExitStatusExt;
-                        match status.signal() {
-                            Some(sig) => 128 + sig,
-                            None => 1,
+        let sup = unsafe { libc::fork() };
+        if sup < 0 {
+            return 1;
+        }
+        if sup == 0 {
+            // ---- supervisor process (single-threaded from here) ----
+            sup_install_handlers();
+            let guest = unsafe { libc::fork() };
+            if guest == 0 {
+                // ---- guest child: raw syscalls only until exec ----
+                let tr = unsafe {
+                    libc::ptrace(
+                        libc::PTRACE_TRACEME,
+                        0,
+                        core::ptr::null_mut::<c_void>(),
+                        core::ptr::null_mut::<c_void>(),
+                    )
+                };
+                let byte: u8 = if tr == 0 { b'T' } else { b'F' };
+                unsafe {
+                    libc::write(sync_fds[1], &byte as *const u8 as *const c_void, 1);
+                    libc::close(sync_fds[1]);
+                    libc::close(sync_fds[0]);
+                    libc::close(res_fds[0]);
+                    libc::close(res_fds[1]);
+                    libc::chdir(cwd_c.as_ptr());
+                }
+                // Guests expect default SIGPIPE (Rust ignores it
+                // process-wide; dispositions survive fork, and only
+                // *caught* handlers reset on exec - ignored persists).
+                unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+                if let Some(prog) = &seccomp_prog {
+                    let r = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                    if r != 0 {
+                        if strict {
+                            sup_write("rustoot: seccomp strict: PR_SET_NO_NEW_PRIVS failed\n");
+                            libc::_exit(125);
                         }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        1
+                        sup_write("rustoot: warning: PR_SET_NO_NEW_PRIVS failed; seccomp not applied\n");
+                    } else if let Err(e) = seccompiler::apply_filter(prog) {
+                        if strict {
+                            let mut buf = String::from("rustoot: seccomp strict install failed: ");
+                            buf.push_str(&format!("{e}\n"));
+                            sup_write(&buf);
+                            libc::_exit(125);
+                        }
+                        let mut buf = String::from("rustoot: warning: seccomp not applied: ");
+                        buf.push_str(&format!("{e}\n"));
+                        sup_write(&buf);
                     }
                 }
-            },
-            _ => 1,
+                unsafe {
+                    libc::execve(prog_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                }
+                // execve returned: error. Report via stderr, exit 127.
+                let err = std::io::Error::last_os_error();
+                let mut buf = String::from("rustoot: execve failed: ");
+                buf.push_str(&format!("{err}\n"));
+                sup_write(&buf);
+                unsafe { libc::_exit(127) };
+            }
+            if guest < 0 {
+                unsafe { libc::_exit(1) };
+            }
+            // Supervisor: read traced byte from guest.
+            unsafe {
+                libc::close(sync_fds[1]);
+                libc::close(res_fds[0]);
+            }
+            let mut byte = [0u8; 1];
+            let n = unsafe { libc::read(sync_fds[0], byte.as_mut_ptr() as *mut c_void, 1) };
+            unsafe { libc::close(sync_fds[0]) };
+            let traced = n == 1 && byte[0] == b'T';
+            let code = sup_wait(guest, traced, debug);
+            let le = code.to_le_bytes();
+            unsafe {
+                let mut off = 0;
+                while off < 4 {
+                    let w = libc::write(res_fds[1], le[off..].as_ptr() as *const c_void, 4 - off);
+                    if w <= 0 {
+                        break;
+                    }
+                    off += w as usize;
+                }
+                libc::close(res_fds[1]);
+                libc::_exit(0);
+            }
         }
-    };
+        // ---- parent (blocking thread) ----
+        sup_for_blocking.store(sup, Ordering::SeqCst);
+        unsafe {
+            libc::close(sync_fds[0]);
+            libc::close(sync_fds[1]);
+            libc::close(res_fds[1]);
+        }
+        let mut code_buf = [0u8; 4];
+        let mut got = 0usize;
+        while got < 4 {
+            let n = unsafe { libc::read(res_fds[0], code_buf[got..].as_mut_ptr() as *mut c_void, 4 - got) };
+            if n <= 0 {
+                break;
+            }
+            got += n as usize;
+        }
+        unsafe { libc::close(res_fds[0]) };
+        // Best-effort reap of the supervisor (exit code already in pipe).
+        let mut st: libc::c_int = 0;
+        unsafe { libc::waitpid(sup, &mut st, libc::WNOHANG) };
+        if got == 4 {
+            i32::from_le_bytes(code_buf)
+        } else {
+            1
+        }
+    })
+    .await;
+
     for h in &forward_handles {
         h.abort();
     }
-    Ok(code)
-}
-
-fn warn_fd2(msg: &str) {
-    unsafe {
-        let bytes = msg.as_bytes();
-        libc::write(libc::STDERR_FILENO, bytes.as_ptr() as *const libc::c_void, bytes.len());
+    match joined {
+        Ok(code) => Ok(code),
+        Err(_) => Ok(1),
     }
 }

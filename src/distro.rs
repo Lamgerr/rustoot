@@ -36,6 +36,14 @@ impl ArchiveKind {
     }
 }
 
+/// OCI registry image reference (Docker Hub library images are
+/// deburreotype rootfs layers - the same source proot-distro uses).
+#[derive(Debug, Clone, Copy)]
+pub struct OciRef {
+    pub repo: &'static str,
+    pub tag: &'static str,
+}
+
 #[derive(Debug, Clone)]
 pub struct DistroSpec {
     pub name: &'static str,
@@ -45,6 +53,9 @@ pub struct DistroSpec {
     pub checksums_url: Option<&'static str>,
     pub require_checksum: bool,
     pub kind: ArchiveKind,
+    /// When Some, the rootfs is pulled from an OCI registry instead of
+    /// `archive_url` (which then holds the oci:// display string).
+    pub oci: Option<OciRef>,
     /// Approximate extracted size in bytes (for the disk-space preflight).
     pub approx_extracted_bytes: u64,
     pub shell_candidates: &'static [&'static str],
@@ -73,14 +84,15 @@ pub fn registry() -> Vec<DistroSpec> {
         v.push(DistroSpec {
             name: "debian",
             display_name: "Debian",
-            version: "bookworm (12) amd64",
-            archive_url: "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-amd64.tar.xz",
-            checksums_url: Some("https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS"),
-            require_checksum: true,
-            kind: ArchiveKind::TarXz,
-            approx_extracted_bytes: 1200 * MB,
+            version: "trixie amd64 (OCI)",
+            archive_url: "oci://docker.io/library/debian:trixie",
+            checksums_url: None,
+            require_checksum: false,
+            kind: ArchiveKind::TarGz,
+            approx_extracted_bytes: 400 * MB,
             shell_candidates: &["/bin/bash", "/bin/sh"],
-            notes: "Official Debian cloud nocloud image (tar.xz, SHA512SUMS).",
+            oci: Some(OciRef { repo: "library/debian", tag: "trixie" }),
+            notes: "Debian trixie slim via OCI registry (digest-verified layer).",
         });
         v.push(DistroSpec {
             name: "ubuntu",
@@ -92,6 +104,7 @@ pub fn registry() -> Vec<DistroSpec> {
             kind: ArchiveKind::TarGz,
             approx_extracted_bytes: 550 * MB,
             shell_candidates: &["/bin/bash", "/bin/sh"],
+            oci: None,
             notes: "Ubuntu base tarball (24.04.1 LTS).",
         });
         v.push(DistroSpec {
@@ -104,6 +117,7 @@ pub fn registry() -> Vec<DistroSpec> {
             kind: ArchiveKind::TarGz,
             approx_extracted_bytes: 180 * MB,
             shell_candidates: &["/bin/sh", "/bin/ash", "/bin/bash"],
+            oci: None,
             notes: "Alpine minirootfs. Smallest supported image.",
         });
     } else {
@@ -111,14 +125,15 @@ pub fn registry() -> Vec<DistroSpec> {
         v.push(DistroSpec {
             name: "debian",
             display_name: "Debian",
-            version: "bookworm (12) arm64",
-            archive_url: "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-arm64.tar.xz",
-            checksums_url: Some("https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS"),
-            require_checksum: true,
-            kind: ArchiveKind::TarXz,
-            approx_extracted_bytes: 1200 * MB,
+            version: "trixie arm64 (OCI)",
+            archive_url: "oci://docker.io/library/debian:trixie",
+            checksums_url: None,
+            require_checksum: false,
+            kind: ArchiveKind::TarGz,
+            approx_extracted_bytes: 400 * MB,
             shell_candidates: &["/bin/bash", "/bin/sh"],
-            notes: "Official Debian cloud nocloud image (tar.xz, SHA512SUMS).",
+            oci: Some(OciRef { repo: "library/debian", tag: "trixie" }),
+            notes: "Debian trixie slim via OCI registry (digest-verified layer).",
         });
         v.push(DistroSpec {
             name: "ubuntu",
@@ -130,6 +145,7 @@ pub fn registry() -> Vec<DistroSpec> {
             kind: ArchiveKind::TarGz,
             approx_extracted_bytes: 550 * MB,
             shell_candidates: &["/bin/bash", "/bin/sh"],
+            oci: None,
             notes: "Ubuntu base tarball (24.04.1 LTS).",
         });
         v.push(DistroSpec {
@@ -142,6 +158,7 @@ pub fn registry() -> Vec<DistroSpec> {
             kind: ArchiveKind::TarGz,
             approx_extracted_bytes: 180 * MB,
             shell_candidates: &["/bin/sh", "/bin/ash", "/bin/bash"],
+            oci: None,
             notes: "Alpine minirootfs. Smallest supported image.",
         });
         v.push(DistroSpec {
@@ -154,6 +171,7 @@ pub fn registry() -> Vec<DistroSpec> {
             kind: ArchiveKind::TarGz,
             approx_extracted_bytes: 1500 * MB,
             shell_candidates: &["/bin/bash", "/bin/sh"],
+            oci: None,
             notes: "Arch Linux ARM generic aarch64 image. Large (~700 MB download); no upstream SHA256SUMS is published, the download is verified by TLS only.",
         });
     }
@@ -420,6 +438,10 @@ mod tests {
     #[test]
     fn registry_urls_are_https_and_named() {
         for spec in registry() {
+            if spec.oci.is_some() {
+                assert!(spec.archive_url.starts_with("oci://"), "{}", spec.name);
+                continue;
+            }
             assert!(spec.archive_url.starts_with("https://"), "{}", spec.name);
             assert!(spec.archive_url.ends_with(".tar.gz") || spec.archive_url.ends_with(".tar.xz"));
             assert!(!spec.name.is_empty());
@@ -438,4 +460,177 @@ mod tests {
         assert_eq!(ArchiveKind::from_path(Path::new("a.tar.xz")).unwrap(), ArchiveKind::TarXz);
         assert!(ArchiveKind::from_path(Path::new("a.zip")).is_err());
     }
+}
+
+// ---------------------------------------------------------------------------
+// OCI registry pull (Docker Hub anonymous): token -> manifest -> layers.
+// Used for Debian (debuerreotype rootfs layers, same source proot-distro
+// uses). Layers are digest-verified; multiple layers extract in order.
+// ---------------------------------------------------------------------------
+
+pub fn oci_platform_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        _ => "arm64",
+    }
+}
+
+fn oci_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+}
+
+fn oci_token(repo: &str) -> Result<String> {
+    let url = format!(
+        "https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
+    );
+    let resp = oci_agent()
+        .get(&url)
+        .set("User-Agent", concat!("rustoot/", env!("CARGO_PKG_VERSION")))
+        .call()
+        .map_err(|e| anyhow::anyhow!("OCI token request failed: {e}"))?;
+    let text = resp.into_string()?;
+    let v: serde_json::Value = serde_json::from_str(&text)?;
+    let tok = v
+        .get("token")
+        .or_else(|| v.get("access_token"))
+        .and_then(|t| t.as_str())
+        .ok_or_else(|| anyhow::anyhow!("OCI token response missing token"))?;
+    Ok(tok.to_string())
+}
+
+fn oci_manifest(repo: &str, reference: &str, token: &str) -> Result<serde_json::Value> {
+    let url = format!("https://registry-1.docker.io/v2/{repo}/manifests/{reference}");
+    let resp = oci_agent()
+        .get(&url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set(
+            "Accept",
+            "application/vnd.oci.image.index.v1+json, \
+             application/vnd.oci.image.manifest.v1+json, \
+             application/vnd.docker.distribution.manifest.list.v2+json, \
+             application/vnd.docker.distribution.manifest.v2+json",
+        )
+        .set("User-Agent", concat!("rustoot/", env!("CARGO_PKG_VERSION")))
+        .call()
+        .map_err(|e| anyhow::anyhow!("OCI manifest {reference} failed: {e}"))?;
+    let text = resp.into_string()?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn download_authed(url: &str, dest: &Path, quiet: bool, auth: Option<&str>) -> Result<u64> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension("part");
+    let agent = oci_agent();
+    let mut req = agent.get(url).set("User-Agent", concat!("rustoot/", env!("CARGO_PKG_VERSION")));
+    if let Some(a) = auth {
+        req = req.set("Authorization", &format!("Bearer {a}"));
+    }
+    let resp = req
+        .call()
+        .map_err(|e| anyhow::anyhow!("GET {url}: {e}"))?;
+    let total: u64 = resp.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut reader = resp.into_reader();
+    let mut file = std::fs::File::create(&tmp)?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut written: u64 = 0;
+    let mut last_pct: u64 = 101;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        written += n as u64;
+        if !quiet && total > 0 {
+            let pct = written * 100 / total;
+            if pct != last_pct && pct % 5 == 0 {
+                last_pct = pct;
+                eprintln!("\r  downloading layer {} ({}%)", human_bytes(written), pct);
+            }
+        }
+    }
+    file.flush()?;
+    std::fs::rename(&tmp, dest)?;
+    Ok(written)
+}
+
+/// Download all layers of an OCI image for the host arch.
+/// Returns Vec<(cache_path, digest_hex)> in extraction order.
+pub fn download_oci_layers(
+    oci: &OciRef,
+    cache_dir: &Path,
+    quiet: bool,
+) -> Result<Vec<(PathBuf, String)>> {
+    let token = oci_token(oci.repo)?;
+    let top = oci_manifest(oci.repo, oci.tag, &token)?;
+    let manifest = if let Some(list) = top.get("manifests").and_then(|m| m.as_array()) {
+        let arch = oci_platform_arch();
+        let digest = list
+            .iter()
+            .find(|e| {
+                e.get("platform")
+                    .and_then(|p| p.get("architecture"))
+                    .and_then(|a| a.as_str())
+                    == Some(arch)
+            })
+            .and_then(|e| e.get("digest"))
+            .and_then(|d| d.as_str())
+            .ok_or_else(|| anyhow::anyhow!("no manifest for arch {arch} in {}:{}", oci.repo, oci.tag))?;
+        oci_manifest(oci.repo, digest, &token)?
+    } else {
+        top
+    };
+    let layers = manifest
+        .get("layers")
+        .and_then(|l| l.as_array())
+        .ok_or_else(|| anyhow::anyhow!("OCI manifest has no layers"))?;
+    if layers.is_empty() {
+        anyhow::bail!("OCI manifest has no layers");
+    }
+    let mut out: Vec<(PathBuf, String)> = Vec::new();
+    let repo_san = oci.repo.replace('/', "-");
+    for (i, layer) in layers.iter().enumerate() {
+        let digest_full = layer
+            .get("digest")
+            .and_then(|d| d.as_str())
+            .ok_or_else(|| anyhow::anyhow!("layer {i} missing digest"))?;
+        let digest_hex = digest_full
+            .strip_prefix("sha256:")
+            .ok_or_else(|| anyhow::anyhow!("unsupported layer digest {digest_full}"))?
+            .to_string();
+        let dest = cache_dir.join(format!(
+            "oci-{repo_san}-{}-{}-layer{i}.tar.gz",
+            oci.tag,
+            oci_platform_arch()
+        ));
+        let valid = dest.is_file()
+            && sha256_file(&dest).map(|h| h.eq_ignore_ascii_case(&digest_hex)).unwrap_or(false);
+        if valid {
+            if !quiet {
+                eprintln!("rustoot: using cached OCI layer {}", dest.display());
+            }
+        } else {
+            if !quiet {
+                eprintln!("rustoot: downloading OCI layer {i} ({digest_full}) ...");
+            }
+            let url = format!(
+                "https://registry-1.docker.io/v2/{}/blobs/{digest_full}",
+                oci.repo
+            );
+            download_authed(&url, &dest, quiet, Some(&token))?;
+            let actual = sha256_file(&dest)?;
+            if !actual.eq_ignore_ascii_case(&digest_hex) {
+                anyhow::bail!(
+                    "OCI layer digest mismatch: expected {digest_hex}, got {actual}"
+                );
+            }
+        }
+        out.push((dest, digest_hex));
+    }
+    Ok(out)
 }

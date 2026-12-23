@@ -542,6 +542,8 @@ fn exec_guest(spec: &NamespaceSpec, err_w: RawFd) -> ! {
             env_c.iter().map(|c| c.as_ptr()).collect();
         env_ptrs.push(std::ptr::null());
 
+        // Reset Rust-runtime SIGPIPE ignore for guest semantics.
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         libc::execve(prog_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
         let e = std::io::Error::last_os_error();
         preexec_exit(

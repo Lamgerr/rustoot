@@ -128,7 +128,8 @@ async fn cmd_install(paths: &Paths, cfg: &Config, a: cli::InstallArgs) -> Result
         None => Some(distro::find(&name)?),
     };
 
-    // Resolve the archive to extract from.
+    // Resolve the archive(s) to extract from (OCI specs pull layers).
+    let mut extra_layers: Vec<(PathBuf, String)> = Vec::new();
     let (archive_path, kind, archive_sha, source_url, approx_need) = match (&from_file, &spec_opt) {
         (Some(file), None) => {
             if !file.is_file() {
@@ -138,6 +139,22 @@ async fn cmd_install(paths: &Paths, cfg: &Config, a: cli::InstallArgs) -> Result
             let sha = distro::sha256_file(file)?;
             let size = std::fs::metadata(file)?.len();
             (file.clone(), kind, Some(sha), format!("file://{}", file.display()), size.saturating_mul(4).max(200 * 1024 * 1024))
+        }
+        (None, Some(spec)) if spec.oci.is_some() => {
+            let oci = spec.oci.unwrap();
+            let layers = distro::download_oci_layers(&oci, &paths.cache_dir, false)?;
+            let (first_path, first_digest) = layers[0].clone();
+            for extra in layers.iter().skip(1) {
+                extra_layers.push(extra.clone());
+            }
+            let need = spec.approx_extracted_bytes.saturating_mul(2);
+            (
+                first_path,
+                distro::ArchiveKind::TarGz,
+                Some(first_digest.clone()),
+                format!("oci://docker.io/{}:{}@sha256:{first_digest}", oci.repo, oci.tag),
+                need,
+            )
         }
         (None, Some(spec)) => {
             let fname = distro::cache_file_for(spec);
@@ -180,6 +197,11 @@ async fn cmd_install(paths: &Paths, cfg: &Config, a: cli::InstallArgs) -> Result
         "rustoot: extracted {} files, {} dirs, {} symlinks ({} device nodes skipped — engines bind /dev at runtime)",
         stats.files, stats.dirs, stats.symlinks, stats.skipped_devices
     );
+    for (layer_path, _digest) in &extra_layers {
+        eprintln!("rustoot: extracting additional OCI layer {} ...", layer_path.display());
+        rootfs::extract(layer_path, &tmp_rootfs, kind)
+            .with_context(|| format!("extracting layer {}", layer_path.display()))?;
+    }
 
     let actions = rootfs::seed_rootfs(&tmp_rootfs)?;
     for act in &actions {
@@ -233,7 +255,8 @@ async fn cmd_install(paths: &Paths, cfg: &Config, a: cli::InstallArgs) -> Result
         log::warn!("path index build failed (non-fatal): {e:#}");
     }
 
-    if !cfg.keep_cache && from_file.is_none() {
+    let is_oci = spec_opt.as_ref().map(|s| s.oci.is_some()).unwrap_or(false);
+    if !cfg.keep_cache && from_file.is_none() && !is_oci {
         let _ = std::fs::remove_file(&archive_path);
     }
 
