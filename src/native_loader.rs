@@ -1424,14 +1424,6 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         let env0 = unsafe { *(envp_ptr as *const u64) };
         eprintln!("[native] stack argc={argc_on_stack} argv0={argv0:#x} env0={env0:#x}");
         eprintln!("[native] __environ={envp_ptr:#x}");
-        let mut words = [0u32; 4];
-        for (i, w) in words.iter_mut().enumerate() {
-            *w = unsafe { *((entry + i * 4) as *const u32) };
-        }
-        eprintln!(
-            "[native] entry={entry:#x} words={:08x} {:08x} {:08x} {:08x}",
-            words[0], words[1], words[2], words[3]
-        );
         eprintln!(
             "[native] host trampoline={:p} fini={:p}",
             rustoot_run_guest as *const (),
