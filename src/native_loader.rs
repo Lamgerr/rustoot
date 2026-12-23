@@ -1128,6 +1128,14 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
     let main_obj = &objects[0];
     let entry = main_obj.bias.wrapping_add(main_obj.entry as usize);
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
+        eprintln!("[native] jumping to entry {entry:#x}, stack {stack:#x}");
+        eprintln!("[native] argv: {:?}", req.argv);
+        eprintln!("[native] env count: {}", req.env.len());
+        // Dump first 64 bytes of stack
+        let stack_slice = unsafe { core::slice::from_raw_parts(stack as *const u64, 8) };
+        eprintln!("[native] stack[0..8]: {:?}", stack_slice);
+    }
     unsafe { jump_to(entry, stack) }
     Ok(())
 }
