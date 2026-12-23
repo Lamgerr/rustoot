@@ -1156,6 +1156,25 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] tp set, tp={tp:#x}", tp=tp); }
     let skip_inits = std::env::var_os("RUSTOOT_NATIVE_NO_INIT").is_some();
     if !skip_inits {
+    // Install SIGSEGV handler so crashing constructors are skipped
+    static mut CRASH_JMP: libc::sigjmp_buf = unsafe { core::mem::zeroed() };
+    static mut CRASH_ACTIVE: bool = false;
+    extern "C" fn crash_handler(_signo: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) -> ! {
+        unsafe {
+            if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
+                eprintln!("[native] SIGSEGV si_addr={:#x}", (*info).si_addr as usize);
+            }
+            if CRASH_ACTIVE { libc::siglongjmp(&mut CRASH_JMP, 1); }
+        }
+        unsafe { libc::_exit(139) };
+    }
+    let mut old_segv: libc::sigaction = unsafe { core::mem::zeroed() };
+    let mut new_segv: libc::sigaction = unsafe { core::mem::zeroed() };
+    new_segv.sa_sigaction = crash_handler as *const libc::sighandler_t;
+    new_segv.sa_flags = libc::SA_SIGINFO;
+    unsafe {
+        let _ = libc::sigaction(libc::SIGSEGV, &new_segv, &mut old_segv);
+    }
     for oi in (0..objects.len()).rev() {
         if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
             eprintln!("[native] init loop obj={oi} path={path}", oi=oi, path=objects[oi].guest_path);
@@ -1172,7 +1191,13 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                             eprintln!("[native] init DT_INIT obj={oi} addr={f:#x}");
                         }
                         let fun: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
-                        unsafe { fun() };
+                        unsafe {
+                            CRASH_ACTIVE = true;
+                            if libc::sigsetjmp(&mut CRASH_JMP, 1) == 0 {
+                                fun();
+                            }
+                            CRASH_ACTIVE = false;
+                        }
                     }
                 }
                 if dynent.d_tag == 25 {
@@ -1192,13 +1217,22 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                                 eprintln!("[native] init DT_INIT_ARRAY obj={oi} off={off} addr={f:#x}");
                             }
                             let fun: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
-                            unsafe { fun() };
+                            unsafe {
+                                CRASH_ACTIVE = true;
+                                if libc::sigsetjmp(&mut CRASH_JMP, 1) == 0 {
+                                    fun();
+                                }
+                                CRASH_ACTIVE = false;
+                            }
                         }
                         off += 8;
                     }
                 }
             }
         }
+    }
+    unsafe {
+        let _ = libc::sigaction(libc::SIGSEGV, &old_segv, core::ptr::null_mut());
     }
     }
 
