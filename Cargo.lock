@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "rustoot"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "cc",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "rustoot-shim"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libc",
 ]

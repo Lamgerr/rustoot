@@ -445,6 +445,8 @@ async fn cmd_run(paths: &Paths, cfg: &Config, a: cli::RunArgs) -> Result<i32> {
         None => cfg.seccomp_profile.clone(),
     };
 
+    rootfs::ensure_runtime_layout(&rootfs_host);
+    rootfs::ensure_guest_apt_hosts(&rootfs_host);
     let req = engine::RunRequest {
         meta,
         rootfs_host,

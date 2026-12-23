@@ -758,6 +758,7 @@ fn own_symbol_addr(name: &str) -> usize {
         "dlopen" => dlopen as *const () as usize,
         "stat" => stat as *const () as usize,
         "realpath" => realpath as *const () as usize,
+        "getaddrinfo" => getaddrinfo as *const () as usize,
         "execve" => execve as *const () as usize,
         _ => 0,
     }
@@ -1168,6 +1169,126 @@ pub unsafe extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) ->
     core::ptr::copy_nonoverlapping(bytes.as_ptr(), resolved as *mut u8, bytes.len());
     *resolved.add(bytes.len()) = 0;
     resolved
+}
+
+fn guest_hosts_lookup(name: &str) -> Option<String> {
+    let host = resolve_final_host(&to_host("/etc/hosts"));
+    let data = unsafe { read_head(&host, 64 * 1024) }?;
+    let text = String::from_utf8_lossy(&data);
+    let want = name.trim_end_matches('.');
+    let mut fallback = None;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let Some(ip) = fields.next() else { continue };
+        if !fields.any(|h| h.trim_end_matches('.').eq_ignore_ascii_case(want)) {
+            continue;
+        }
+        if !ip.contains(':') {
+            return Some(ip.to_string());
+        }
+        fallback = Some(ip.to_string());
+    }
+    fallback
+}
+
+fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let mut out = [0u8; 4];
+    for (i, p) in parts.iter().enumerate() {
+        out[i] = p.parse::<u8>().ok()?;
+    }
+    Some(out)
+}
+
+fn service_port(service: *const c_char) -> u16 {
+    if service.is_null() {
+        return 80u16.to_be();
+    }
+    let Some(s) = cstr(service) else { return 80u16.to_be() };
+    match s.as_str() {
+        "http" => 80u16.to_be(),
+        "https" => 443u16.to_be(),
+        _ => s.parse::<u16>().unwrap_or(80).to_be(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn getaddrinfo(
+    node: *const c_char,
+    service: *const c_char,
+    hints: *const libc::addrinfo,
+    res: *mut *mut libc::addrinfo,
+) -> c_int {
+    if res.is_null() {
+        return libc::EAI_FAIL;
+    }
+    *res = core::ptr::null_mut();
+    if node.is_null() {
+        return libc::EAI_NONAME;
+    }
+    let Some(name) = cstr(node) else { return libc::EAI_NONAME };
+    let ip = match guest_hosts_lookup(&name).and_then(|s| parse_ipv4(&s)) {
+        Some(ip) => ip,
+        None => return libc::EAI_NONAME,
+    };
+    let (socktype, protocol) = if hints.is_null() {
+        (libc::SOCK_STREAM, 0)
+    } else {
+        ((*hints).ai_socktype, (*hints).ai_protocol)
+    };
+    let ai = libc::calloc(1, core::mem::size_of::<libc::addrinfo>()) as *mut libc::addrinfo;
+    let sa = libc::calloc(1, core::mem::size_of::<libc::sockaddr_in>()) as *mut libc::sockaddr_in;
+    if ai.is_null() || sa.is_null() {
+        if !ai.is_null() { libc::free(ai as *mut c_void); }
+        if !sa.is_null() { libc::free(sa as *mut c_void); }
+        return libc::EAI_MEMORY;
+    }
+    (*sa).sin_family = libc::AF_INET as u16;
+    (*sa).sin_port = service_port(service);
+    (*sa).sin_addr.s_addr = u32::from_ne_bytes(ip);
+    (*ai).ai_family = libc::AF_INET;
+    (*ai).ai_socktype = socktype;
+    (*ai).ai_protocol = protocol;
+    (*ai).ai_addrlen = core::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    (*ai).ai_addr = sa as *mut libc::sockaddr;
+    *res = ai;
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn freeaddrinfo(mut res: *mut libc::addrinfo) {
+    while !res.is_null() {
+        let next = (*res).ai_next;
+        if !(*res).ai_addr.is_null() {
+            libc::free((*res).ai_addr as *mut c_void);
+        }
+        if !(*res).ai_canonname.is_null() {
+            libc::free((*res).ai_canonname as *mut c_void);
+        }
+        libc::free(res as *mut c_void);
+        res = next;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __realpath_chk(
+    path: *const c_char,
+    resolved: *mut c_char,
+    _buflen: usize,
+) -> *mut c_char {
+    realpath(path, resolved)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn canonicalize_file_name(path: *const c_char) -> *mut c_char {
+    realpath(path, core::ptr::null_mut())
 }
 
 #[no_mangle]

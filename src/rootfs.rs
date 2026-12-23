@@ -34,6 +34,91 @@ fn open_decoder(path: &Path, kind: ArchiveKind) -> Result<Box<dyn Read>> {
 }
 
 /// Extract `archive` into `dest` (created if needed). Parent must exist.
+/// Create writable apt/dpkg runtime directories that some OCI layers omit.
+/// Paths are host-side, so apt works even when its own mkdir/realpath path
+/// handling is interposed by the loader shim.
+fn apt_source_hosts(rootfs: &Path) -> Vec<String> {
+    let mut files = vec![rootfs.join("etc/apt/sources.list")];
+    if let Ok(rd) = std::fs::read_dir(rootfs.join("etc/apt/sources.list.d")) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if matches!(p.extension().and_then(|x| x.to_str()), Some("list" | "sources")) {
+                files.push(p);
+            }
+        }
+    }
+    let mut hosts: Vec<String> = Vec::new();
+    for f in files {
+        let Ok(text) = std::fs::read_to_string(f) else { continue };
+        for token in text.split_whitespace() {
+            let Some(pos) = token.find("://") else { continue };
+            let rest = &token[pos + 3..];
+            let Some(host) = rest.split('/').next() else { continue };
+            let host = host.rsplit('@').next().unwrap_or(host);
+            let host = host.split(':').next().unwrap_or(host).trim_end_matches('.');
+            if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+                continue;
+            }
+            if !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+                hosts.push(host.to_string());
+            }
+        }
+    }
+    hosts
+}
+
+/// Resolve apt source hostnames with the host resolver and append them to the
+/// guest's /etc/hosts. Android's Bionic resolver (used by rustoot itself) can
+/// resolve names that the guest's glibc resolver cannot reach reliably.
+pub fn ensure_guest_apt_hosts(rootfs: &Path) {
+    use std::net::ToSocketAddrs;
+    let hosts_path = rootfs.join("etc/hosts");
+    let existing = std::fs::read_to_string(&hosts_path).unwrap_or_default();
+    let mut additions = Vec::new();
+    for host in apt_source_hosts(rootfs) {
+        let already = existing.lines().any(|line| {
+            let line = line.split('#').next().unwrap_or("");
+            let mut fields = line.split_whitespace();
+            let _ = fields.next();
+            fields.any(|h| h.trim_end_matches('.').eq_ignore_ascii_case(&host))
+        });
+        if already {
+            continue;
+        }
+        let Ok(addrs) = (host.as_str(), 80).to_socket_addrs() else { continue };
+        if let Some(ip) = addrs.map(|a| a.ip()).find(|ip| ip.is_ipv4()) {
+            additions.push(format!("{ip} {host} # rustoot-dns"));
+        }
+    }
+    if additions.is_empty() {
+        return;
+    }
+    let mut out = existing;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&additions.join("\n"));
+    out.push('\n');
+    let _ = std::fs::write(&hosts_path, out);
+}
+
+pub fn ensure_runtime_layout(rootfs: &Path) {
+    for dir in [
+        "var/lib/apt/lists/partial",
+        "var/lib/apt/lists/auxfiles",
+        "var/cache/apt/archives/partial",
+        "var/lib/dpkg",
+        "var/log/apt",
+    ] {
+        let _ = std::fs::create_dir_all(rootfs.join(dir));
+    }
+    let status = rootfs.join("var/lib/dpkg/status");
+    let old = rootfs.join("var/lib/dpkg/status-old");
+    if !status.exists() && old.exists() {
+        let _ = std::fs::copy(&old, &status);
+    }
+}
+
 pub fn extract(archive: &Path, dest: &Path, kind: ArchiveKind) -> Result<ExtractStats> {
     std::fs::create_dir_all(dest)
         .with_context(|| format!("creating {}", dest.display()))?;

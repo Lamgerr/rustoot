@@ -72,7 +72,7 @@ namespace + OverlayFS engine automatically.
 Download the release pair (binary + shim must stay together):
 
 ```sh
-gh release download v0.5.7 -p 'rustoot-aarch64-linux-android' -p 'rustoot_shim-aarch64.so'
+gh release download v0.5.8 -p 'rustoot-aarch64-linux-android' -p 'rustoot_shim-aarch64.so'
 chmod +x rustoot-aarch64-linux-android
 ./rustoot-aarch64-linux-android --version
 
@@ -282,7 +282,7 @@ native **aarch64 Linux** integration job (mini rootfs fixture:
 `main`. Publishing a release is a step in the same workflow:
 
 ```sh
-git tag v0.5.7 && git push origin v0.5.7
+git tag v0.5.8 && git push origin v0.5.8
 # attaches rustoot-aarch64-linux-android + rustoot_shim-aarch64.so
 ```
 
