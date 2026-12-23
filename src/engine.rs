@@ -226,7 +226,7 @@ pub async fn execute(req: RunRequest, cfg: &Config) -> Result<i32> {
 /// probe-style calls glibc falls back from). No syscall tracing, no
 /// path translation here - that remains the shim's job. Overhead is
 /// one stop per trapped call, typically a handful per process.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn wait_traced(pid: i32) -> i32 {
     use std::os::raw::c_void;
     loop {
