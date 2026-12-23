@@ -570,6 +570,7 @@ pub fn enter(req: &NativeRequest) -> std::result::Result<(), String> {
 }
 
 fn enter_inner(req: &NativeRequest) -> Result<()> {
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] enter start"); }
     // ---- discovery: BFS over DT_NEEDED ---------------------------------
     let rootfs = req.rootfs.clone();
     let mut objects: Vec<Obj> = Vec::new();
@@ -685,6 +686,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
 
     // ---- map segments -----------------------------------------------------
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] mapped phase, {} objects", objects.len()); }
     for o in objects.iter_mut() {
         map_object(o)?;
     }
@@ -702,6 +704,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
 
     // ---- TLS layout (glibc variant I) ------------------------------------
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] segments mapped"); }
     let mut next_tls_idx = 1usize;
     for o in objects.iter_mut() {
         if o.tls.is_some() {
@@ -795,6 +798,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
 
     // ---- symbol index ------------------------------------------------------
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] tls done tp={tp:#x}", tp = tp); }
     let provider = provider_symbols();
     let mut index: HashMap<String, (usize, usize, u64)> = HashMap::new(); // name -> (obj, symtab_idx, size)
     for (oi, o) in objects.iter().enumerate() {
@@ -833,9 +837,11 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     };
 
     // ---- relocations (dependencies first: reverse scope order) ----------
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] symbol index done"); }
     // TLS must be set up numerically before TPREL relocs; TP register
     // is set before init calls below.
     for oi in (0..objects.len()).rev() {
+        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] relocating obj {oi}"); }
         let (relocs, dynsym_names): (Vec<(u64, Option<i64>, usize, u32)>, Vec<String>) = {
             let elf = objects[oi].parse()?;
             let mut v: Vec<(u64, Option<i64>, usize, u32)> = Vec::new();
@@ -988,6 +994,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
 
     // ---- globals for _dl stubs -------------------------------------------
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] relocations done"); }
     unsafe {
         let mut objs: Vec<(usize, usize, usize)> = Vec::new();
         let mut phdrs_list: Vec<(usize, *const std::ffi::c_char, usize, u16)> = Vec::new();
@@ -1062,6 +1069,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
 
     // ---- set TP and run init arrays ---------------------------------------
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] globals done, running inits"); }
     set_tp(tp);
     for oi in (0..objects.len()).rev() {
         let elf = objects[oi].parse()?;
@@ -1100,6 +1108,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
 
     // ---- initial stack -----------------------------------------------------
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] inits done, building stack"); }
     let stack = build_stack(req, &objects)?;
     unsafe {
         EXPORT_DL_STACK_END = stack as *mut std::ffi::c_void;
