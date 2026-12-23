@@ -19,8 +19,7 @@
 
 use anyhow::{Context, Result};
 use std::ffi::CString;
-use goblin::elf::dynamic::DT_NULL;
-use goblin::elf::program_header::{PT_DYNAMIC, PT_LOAD, PT_TLS};
+use goblin::elf::program_header::{PT_LOAD, PT_TLS};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -352,6 +351,107 @@ pub struct FakeRtldGlobal([usize; 512]);
 pub static mut FAKE_RTLD_GLOBAL: FakeRtldGlobal = FakeRtldGlobal([0; 512]);
 pub static mut FAKE_RTLD_GLOBAL_RO: FakeRtldGlobal = FakeRtldGlobal([0; 512]);
 
+// Final trampoline.  It runs after the TLS remap (and, on x86_64, after
+// switching FS) so no Rust/stdio code executes with the guest thread
+// pointer.  Args are the C ABI order: funcs, len, entry, stack, fini, tp.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".global rustoot_run_guest",
+    ".type rustoot_run_guest, %function",
+    "rustoot_run_guest:",
+    "sub sp, sp, #48",
+    "str x22, [sp, #0]",
+    "str x23, [sp, #8]",
+    "str x21, [sp, #16]",
+    "str x19, [sp, #24]",
+    "str x20, [sp, #32]",
+    "mov x22, x3",
+    "mov x23, x4",
+    "mov x21, x2",
+    "mov x19, x0",
+    "mov x20, x1",
+    "1:",
+    "cbz x20, 2f",
+    "ldr x24, [x19], #8",
+    "str x19, [sp, #24]",
+    "sub x20, x20, #1",
+    "str x20, [sp, #32]",
+    "blr x24",
+    "b 1b",
+    "2:",
+    "ldr x22, [sp, #0]",
+    "ldr x23, [sp, #8]",
+    "ldr x21, [sp, #16]",
+    "add sp, sp, #48",
+    "mov sp, x22",
+    "mov x0, x23",
+    "mov x30, #0",
+    "br x21",
+);
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".global rustoot_run_guest",
+    ".type rustoot_run_guest, @function",
+    "rustoot_run_guest:",
+    "sub rsp, 40",
+    "mov [rsp+0], rcx",
+    "mov [rsp+8], r8",
+    "mov [rsp+16], rdx",
+    "mov [rsp+24], rdi",
+    "mov [rsp+32], rsi",
+    "mov r10, r9",
+    "test r10, r10",
+    "jz 3f",
+    "mov rax, 158",
+    "mov rdi, 0x1002",
+    "mov rsi, r10",
+    "syscall",
+    "3:",
+    "1:",
+    "cmp qword ptr [rsp+32], 0",
+    "je 2f",
+    "mov rax, [rsp+24]",
+    "mov rax, [rax]",
+    "add qword ptr [rsp+24], 8",
+    "dec qword ptr [rsp+32]",
+    "call rax",
+    "jmp 1b",
+    "2:",
+    "mov rcx, [rsp+0]",
+    "mov r8, [rsp+8]",
+    "mov rax, [rsp+16]",
+    "add rsp, 40",
+    "mov rsp, rcx",
+    "mov rdx, r8",
+    "xor rbp, rbp",
+    "jmp rax",
+);
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+extern "C" {
+    fn rustoot_run_guest(
+        funcs: *const usize,
+        len: usize,
+        entry: usize,
+        stack: usize,
+        fini: usize,
+        tp: usize,
+    ) -> !;
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+unsafe fn rustoot_run_guest(
+    _funcs: *const usize,
+    _len: usize,
+    _entry: usize,
+    _stack: usize,
+    _fini: usize,
+    _tp: usize,
+) -> ! {
+    unreachable!()
+}
+
 pub unsafe extern "C" fn stub_relocate_object(_obj: *mut std::ffi::c_void) -> u32 {
     0 // already relocated by our loader
 }
@@ -403,7 +503,11 @@ fn tls_copy_templates(dst_tp: usize) {
 
 pub unsafe extern "C" fn stub_allocate_tls_storage() -> *mut std::ffi::c_void {
     unsafe {
-        let total = TLS_TOTAL_SIZE + TLS_TCB_SIZE;
+        let (total, tp_off) = if cfg!(target_arch = "aarch64") {
+            (TLS_TOTAL_SIZE, 0usize)
+        } else {
+            (TLS_TOTAL_SIZE + TLS_TCB_SIZE, TLS_TOTAL_SIZE)
+        };
         let region = libc::mmap(
             core::ptr::null_mut(),
             total,
@@ -415,10 +519,15 @@ pub unsafe extern "C" fn stub_allocate_tls_storage() -> *mut std::ffi::c_void {
         if region == libc::MAP_FAILED {
             return core::ptr::null_mut();
         }
-        let tp = (region as usize) + TLS_TOTAL_SIZE;
+        let tp = (region as usize) + tp_off;
         tls_copy_templates(tp);
-        // tcb[0] = dtv
-        *(tp as *mut usize) = TLS_DTV;
+        if cfg!(target_arch = "aarch64") {
+            *(tp as *mut usize) = TLS_DTV;
+        } else {
+            *(tp as *mut usize) = tp;
+            *((tp + 8) as *mut usize) = TLS_DTV;
+            *((tp + 16) as *mut usize) = tp;
+        }
         tp as *mut std::ffi::c_void
     }
 }
@@ -427,7 +536,13 @@ pub unsafe extern "C" fn stub_allocate_tls(tcb: *mut std::ffi::c_void) -> *mut s
     unsafe {
         let tp = tcb as usize;
         tls_copy_templates(tp);
-        *(tp as *mut usize) = TLS_DTV;
+        if cfg!(target_arch = "aarch64") {
+            *(tp as *mut usize) = TLS_DTV;
+        } else {
+            *(tp as *mut usize) = tp;
+            *((tp + 8) as *mut usize) = TLS_DTV;
+            *((tp + 16) as *mut usize) = tp;
+        }
         tcb
     }
 }
@@ -595,47 +710,6 @@ fn init_array_entry(bias: usize, raw: usize) -> usize {
     }
 }
 
-unsafe fn jump_to(entry: usize, sp: usize, argc: i32, argv: usize, envp: usize) -> ! {
-    // Process-entry ABI: the stack holds argc/argv/envp; the register
-    // carries rtld_fini (x0 on aarch64, rdx on x86_64). glibc's _start
-    // saves it and later calls it from exit(), so it must be our fini
-    // stub - not argc/argv (the previous values made exit() jump into
-    // the initial stack).
-    let _ = (argc, argv, envp);
-    #[cfg(target_arch = "aarch64")]
-    core::arch::asm!(
-        "mov sp, {sp_reg}",
-        "mov x0, {fini_reg}",
-        "mov x30, #0",
-        "br {entry}",
-        sp_reg = in(reg) sp,
-        fini_reg = in(reg) stub_dl_fini as usize,
-        entry = in(reg) entry,
-        options(noreturn)
-    );
-    #[cfg(target_arch = "x86_64")]
-    core::arch::asm!(
-        "mov rsp, {sp_reg}",
-        "mov rdx, {fini_reg}",
-        "xor rbp, rbp",
-        "jmp {entry}",
-        sp_reg = in(reg) sp,
-        fini_reg = in(reg) stub_dl_fini as usize,
-        entry = in(reg) entry,
-        options(noreturn)
-    );
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let _ = (entry, sp);
-        unreachable!()
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn set_tp(tp: usize) {
-    unsafe { rustoot_set_tp(tp) }
-}
-
 #[cfg(target_arch = "aarch64")]
 fn get_tp() -> usize {
     unsafe { rustoot_get_tp() }
@@ -647,22 +721,8 @@ fn get_tp() -> usize {
 
 #[cfg(target_arch = "aarch64")]
 extern "C" {
-    fn rustoot_set_tp(tp: usize);
     fn rustoot_get_tp() -> usize;
 }
-#[cfg(target_arch = "x86_64")]
-fn set_tp(tp: usize) {
-    unsafe {
-        libc::syscall(
-            libc::SYS_arch_prctl as libc::c_long,
-            0x1002 as libc::c_long,
-            tp,
-        );
-    }
-}
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-fn set_tp(_tp: usize) {}
-
 /// Custom-linker entry. Runs in the forked guest child (before any
 /// guest code executes). On success this diverges into the guest
 /// `_start`. On pre-jump errors returns Err(String) and the caller
@@ -677,7 +737,6 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     let rootfs = req.rootfs.clone();
     let mut objects: Vec<Obj> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<(String, PathBuf)> = VecDeque::new();
 
     let main_host = crate::elfload::resolve_in_rootfs(&rootfs, &req.guest_prog);
     if !main_host.exists() {
@@ -695,7 +754,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         anyhow::bail!("native loader: static guest (use interp-exec path)");
     }
 
-    let mut push_obj = |host_path: PathBuf, guest_path: String, is_interp: bool, is_main: bool, bytes: Vec<u8>, objects: &mut Vec<Obj>, seen: &mut HashSet<String>| -> bool {
+    let push_obj = |host_path: PathBuf, guest_path: String, is_interp: bool, is_main: bool, bytes: Vec<u8>, objects: &mut Vec<Obj>, seen: &mut HashSet<String>| -> bool {
         let key = host_path.display().to_string();
         if !seen.insert(key) {
             return false;
@@ -718,9 +777,11 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
 
     push_obj(main_host.clone(), req.guest_prog.clone(), false, true, main_bytes.clone(), &mut objects, &mut seen);
     // Shim first after main in scope order (preload semantics).
-    if let Some(shim_path) = &req.shim {
-        if let Ok(bytes) = read_file(shim_path) {
-            push_obj(shim_path.clone(), shim_path.display().to_string(), false, false, bytes, &mut objects, &mut seen);
+    if std::env::var_os("RUSTOOT_NATIVE_NO_SHIM").is_none() {
+        if let Some(shim_path) = &req.shim {
+            if let Ok(bytes) = read_file(shim_path) {
+                push_obj(shim_path.clone(), shim_path.display().to_string(), false, false, bytes, &mut objects, &mut seen);
+            }
         }
     }
     let interp_host_opt: Option<PathBuf> = interp_guest.as_ref().map(|g| {
@@ -780,7 +841,6 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
             }
         }
         qi += 1;
-        let _ = &queue;
     }
     // Fill sonames (for dedup display / TLS / _dl_find_dso).
     for o in objects.iter_mut() {
@@ -823,7 +883,12 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
     }
 
     // ---- TLS layout (glibc variant I) ------------------------------------
-    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] segments mapped"); }
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
+        eprintln!("[native] segments mapped");
+        for (i, o) in objects.iter().enumerate() {
+            eprintln!("[native] obj {i} bias={:#x} path={}", o.bias, o.guest_path);
+        }
+    }
     let mut next_tls_idx = 1usize;
     for o in objects.iter_mut() {
         if o.tls.is_some() {
@@ -832,10 +897,27 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         }
     }
     let n_tls = next_tls_idx - 1;
-    // Offsets descending from TP (blocks below TCB).
+    // aarch64 glibc uses TLS variant I (TLS_DTV_AT_TP): TP points at the
+    // tcbhead_t, static blocks live at positive offsets after it, and a
+    // struct pthread sits before TP.  x86_64 uses variant II: the TCB is
+    // at TP and blocks live below it.
+    let tcb_size: usize = if cfg!(target_arch = "aarch64") { 16 } else { 2048 };
+    let pre_tcb_size: usize = if cfg!(target_arch = "aarch64") { 8192 } else { 0 };
+    let pre_tcb_padded = align_up(pre_tcb_size, 4096);
     let mut tls_offsets: Vec<isize> = vec![0; objects.len()];
-    {
-        let mut used: usize = 0;
+    let total_tls: usize;
+    if cfg!(target_arch = "aarch64") {
+        let mut used = tcb_size;
+        for i in 0..objects.len() {
+            if let Some(tls) = &objects[i].tls {
+                used = align_up(used, tls.align.max(16));
+                tls_offsets[i] = used as isize;
+                used += tls.memsz;
+            }
+        }
+        total_tls = used;
+    } else {
+        let mut used = 0usize;
         for i in (0..objects.len()).rev() {
             if let Some(tls) = &objects[i].tls {
                 used = align_up(used, tls.align.max(16));
@@ -843,101 +925,65 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                 tls_offsets[i] = -(used as isize);
             }
         }
+        total_tls = used;
     }
-    let total_tls: usize = tls_offsets.iter().map(|o| (-*o) as usize).max().unwrap_or(0);
-    let tcb_size: usize = 2048;
     let total_tls_padded = align_up(total_tls, 4096);
-    // On aarch64 Android 11 kernel 4.19, writing to tpidr_el0 is blocked
-    // (msr tpidr_el0 faults). We read the inherited tpidr_el0 (from fork)
-    // and mmap our TLS region MAP_FIXED so our computed `tp` equals the
-    // inherited tpidr_el0, then skip set_tp entirely.
-    //
-    // Keep the exact (possibly unaligned) inherited TP: masking it to a
-    // page boundary shifts every TPREL access by the discarded bits.
+    // On aarch64 the loader must keep the inherited tpidr_el0: msr
+    // tpidr_el0 is blocked on some Android kernels.  Do not remap that
+    // address yet - the loader still needs its own TLS for HashMap, Vec
+    // and debug output.  Compute the addresses now; materialize the
+    // blocks only after every host-side step is finished.
     let inherited_tp: Option<usize> = if cfg!(target_arch = "aarch64") {
         Some(get_tp())
     } else {
         None
     };
     let tls_fixed_addr = inherited_tp
-        .map(|itp| page_down(itp.wrapping_sub(total_tls_padded)));
+        .map(|itp| page_down(itp.wrapping_sub(pre_tcb_padded)));
     let tls_region_len = match (tls_fixed_addr, inherited_tp) {
-        (Some(start), Some(itp)) => page_up(itp.wrapping_add(tcb_size)) - start,
+        (Some(start), Some(itp)) => page_up(itp.wrapping_add(total_tls_padded)) - start,
+        _ if cfg!(target_arch = "aarch64") => pre_tcb_padded + total_tls_padded,
         _ => total_tls_padded + tcb_size,
     };
-    let tls_region = unsafe {
-        libc::mmap(
-            tls_fixed_addr.unwrap_or(0) as *mut libc::c_void,
-            tls_region_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS
-                | if tls_fixed_addr.is_some() { libc::MAP_FIXED } else { 0 },
-            -1,
-            0,
-        )
-    };
-    if tls_region == libc::MAP_FAILED {
-        if let Some(addr) = tls_fixed_addr {
-            anyhow::bail!("native loader: TLS MAP_FIXED at {addr:#x} failed (tpidr_el0 ~ {addr:#x}+{tls_region_len})");
+    let mut tls_region: usize = 0;
+    if tls_fixed_addr.is_none() {
+        let r = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                tls_region_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if r == libc::MAP_FAILED {
+            anyhow::bail!("native loader: TLS mmap failed");
         }
-        anyhow::bail!("native loader: TLS mmap failed");
+        tls_region = r as usize;
     }
-    let tp = inherited_tp.unwrap_or((tls_region as usize) + total_tls_padded);
-    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
-        eprintln!("[native] tls region={:#x} len={tls_region_len:#x} inherited_tp={inherited_tp:?} tp={tp:#x}", tls_region as usize);
-    }
-    // Copy templates + record blocks.
+    let tp = inherited_tp.unwrap_or(if cfg!(target_arch = "aarch64") {
+        tls_region + pre_tcb_padded
+    } else {
+        tls_region + total_tls_padded
+    });
     let mut templates: Vec<(isize, usize, usize)> = Vec::new();
     for (i, o) in objects.iter_mut().enumerate() {
         if let Some(tls) = &o.tls {
             let block = (tp as isize + tls_offsets[i]) as usize;
             o.tls_block = block;
             let src = o.bias.wrapping_add(tls.vaddr);
-            if tls.filesz > 0 {
-                unsafe { core::ptr::copy_nonoverlapping(src as *const u8, block as *mut u8, tls.filesz) };
-            }
             templates.push((tls_offsets[i], tls.filesz, src));
         }
     }
-    // dtv: [header][module1][module2]... tcb.dtv points at module1 slot
-    // (glibc convention: header at dtv[-1]).
-    let dtv_len = (n_tls + 2) * 16;
-    let dtv_raw = unsafe {
-        libc::mmap(
-            core::ptr::null_mut(),
-            dtv_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    if dtv_raw == libc::MAP_FAILED {
-        anyhow::bail!("native loader: dtv mmap failed");
-    }
-    let dtv_base = dtv_raw as usize; // header slot
-    unsafe {
-        // header: counter=1, pointer=dtv_base+16 (module1 slot addr)
-        *(dtv_base as *mut u64) = 1;
-        *((dtv_base + 8) as *mut usize) = dtv_base + 16;
-        for o in objects.iter() {
-            if o.tls_index > 0 {
-                let slot = dtv_base + o.tls_index * 16;
-                *(slot as *mut i64) = (tp as isize - o.tls_block as isize) as i64 * -1;
-                // ^ offset field unused by our TPREL math; set pointer:
-                // dtv_t layout: { isize offset; void* pointer; }
-                *(slot as *mut isize) = (o.tls_block as isize - tp as isize);
-                *((slot + 8) as *mut usize) = o.tls_block;
-            }
-        }
-        // TCB: [0]=dtv (points at module1 slot per glibc convention)
-        *(tp as *mut usize) = dtv_base + 16;
-        *((tp + 8) as *mut usize) = 0; // multiple_threads
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
+        eprintln!(
+            "[native] tls plan tp={tp:#x} total={total_tls:#x} region={tls_region:#x} len={tls_region_len:#x} inherited={inherited_tp:?} fixed={tls_fixed_addr:?}"
+        );
     }
     unsafe {
         TLS_TOTAL_SIZE = total_tls;
         TLS_TCB_SIZE = tcb_size;
-        TLS_DTV = dtv_base + 16;
         TLS_TEMPLATES = templates;
     }
 
@@ -1140,42 +1186,41 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                     deferred_ifunc.push((target, resolver, 0, r_type));
                 }
                 rt::TLS_TPREL64 => {
-                    let v = match &resolved {
-                        Some(r) => (r.addr as i64).wrapping_sub(tp as i64).wrapping_add(addend),
-                        None => addend,
+                    let off = match &resolved {
+                        Some(r) if r.obj_idx != usize::MAX => {
+                            (objects[r.obj_idx].tls_block as i64 - tp as i64)
+                                .wrapping_add(r.st_value as i64)
+                        }
+                        Some(_) => 0,
+                        None => objects[oi].tls_block as i64 - tp as i64,
                     };
-                    puti64(target, v);
+                    puti64(target, off.wrapping_add(addend));
                 }
                 rt::TLS_DTPOFF64 => {
-                    let v = match &resolved {
-                        Some(r) => {
-                            let block = if r.obj_idx == usize::MAX {
-                                tp
-                            } else {
-                                objects[r.obj_idx].tls_block
-                            };
-                            (r.addr as i64).wrapping_sub(block as i64).wrapping_add(addend)
-                        }
-                        None => addend,
+                    let off = match &resolved {
+                        Some(r) if r.obj_idx != usize::MAX => r.st_value as i64,
+                        _ => 0,
                     };
-                    puti64(target, v);
+                    puti64(target, off.wrapping_add(addend));
                 }
                 rt::TLS_DTPMOD64 => {
                     let v = match &resolved {
                         Some(r) if r.obj_idx != usize::MAX => objects[r.obj_idx].tls_index as i64,
-                        _ => 0,
+                        _ => objects[oi].tls_index as i64,
                     };
                     puti64(target, v.wrapping_add(addend));
                 }
                 rt::TLS_DESC => {
-                    // desc = { fun: _dl_tlsdesc_return, arg: sym_addr - tp }
-                    let arg = match &resolved {
-                        Some(r) => {
-                            let block = objects[r.obj_idx].tls_block;
-                            (block as i64).wrapping_add(r.st_value as i64).wrapping_sub(tp as i64)
+                    // desc = { fun: _dl_tlsdesc_return, arg: offset-from-TP }
+                    let off = match &resolved {
+                        Some(r) if r.obj_idx != usize::MAX => {
+                            (objects[r.obj_idx].tls_block as i64 - tp as i64)
+                                .wrapping_add(r.st_value as i64)
                         }
-                        None => 0,
-                    }.wrapping_add(addend);
+                        Some(_) => 0,
+                        None => objects[oi].tls_block as i64 - tp as i64,
+                    };
+                    let arg = off.wrapping_add(addend);
                     put64(target, provider["_dl_tlsdesc_return"] as u64);
                     puti64(target + 8, arg);
                     // Skip the argument slot (8 bytes ahead) to avoid re-processing
@@ -1212,6 +1257,10 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
         }
         if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
             eprintln!("[native] resolved {} IFUNC resolvers", cache.len());
+            for o in objects.iter() {
+                if o.guest_path.contains("libc.so.6") {
+                }
+            }
         }
     }
 
@@ -1231,6 +1280,9 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                 FAKE_RTLD_GLOBAL.0[0] = lm_addr; // _dl_ns[0]._ns_loaded
                 FAKE_RTLD_GLOBAL.0[1] = 1; // _dl_ns[0]._ns_nloaded
             }
+            // rtld_global_ro: _dl_debug_mask@0, _dl_platform@8,
+            // _dl_platformlen@16, _dl_pagesize@24.
+            FAKE_RTLD_GLOBAL_RO.0[3] = PAGE;
             let name_c = CString::new(o.guest_path.clone()).unwrap_or_default();
             let name_ptr = name_c.into_raw();
             *((lm_addr + 8) as *mut *const std::ffi::c_char) = name_ptr;
@@ -1295,50 +1347,18 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
             .unwrap_or(0);
     }
 
-    // ---- set TP and run init arrays ---------------------------------------
-    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] globals done, running inits"); }
-    if cfg!(not(target_arch = "aarch64")) {
-        let skip_tp = std::env::var_os("RUSTOOT_NATIVE_NO_TP").is_some();
-        if !skip_tp {
-            set_tp(tp);
-        }
-    }
-    // On aarch64: tpidr_el0 already == tp via MAP_FIXED TLS region,
-    // msr tpidr_el0 is blocked on this kernel so set_tp is intentionally skipped.
-    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] tp set, tp={tp:#x}", tp=tp); }
+    // ---- host-side init planning + TLS materialization --------------------
+    let debug = std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some();
     let skip_inits = std::env::var_os("RUSTOOT_NATIVE_NO_INIT").is_some();
-    if !skip_inits {
-    // Install SIGSEGV handler so crashing constructors are skipped
-    // Install a SIGSEGV handler so a crashing constructor reports its fault
-    // address instead of silently killing the loader; the constructor itself
-    // still runs unprotected (we want it to either work or surface the bug).
-    extern "C" fn crash_handler(_signo: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) -> ! {
-        unsafe {
-            if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
-                // siginfo_t: si_signo/errno/code are three ints, then
-                // padding, then the union at offset 16 (si_addr for faults).
-                let addr = *((info as *const u8).add(16) as *const usize);
-                let words = ctx as *const u64;
-                eprintln!("[native] SIGSEGV si_addr={:#x}", addr);
-                let mut i = 0usize;
-                while i < 48 {
-                    eprintln!("[native] ctx+{}: {:#x}", i * 8, unsafe { *words.add(i) });
-                    i += 1;
-                }
-            }
-            unsafe { libc::_exit(139) };
-        }
-    }
-    let mut old_segv: libc::sigaction = unsafe { core::mem::zeroed() };
-    let mut new_segv: libc::sigaction = unsafe { core::mem::zeroed() };
-    new_segv.sa_sigaction = crash_handler as usize;
-    new_segv.sa_flags = libc::SA_SIGINFO;
-    unsafe {
-        let _ = libc::sigaction(libc::SIGSEGV, &new_segv, &mut old_segv);
-    }
+    let skip_tp = std::env::var_os("RUSTOOT_NATIVE_NO_TP").is_some();
+    // Collect constructors before the TLS remap: after it the loader's own
+    // TLS may be gone, so the post-remap path must not parse, allocate, or
+    // do debug I/O.
+    let mut init_calls: Vec<(usize, usize)> = Vec::new();
+    let skip_shim_init = std::env::var_os("RUSTOOT_NATIVE_NO_SHIM_INIT").is_some();
     for oi in (0..objects.len()).rev() {
-        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
-            eprintln!("[native] init loop obj={oi} path={path}", oi=oi, path=objects[oi].guest_path);
+        if skip_shim_init && objects[oi].guest_path.contains("librustoot_shim") {
+            continue;
         }
         let elf = objects[oi].parse()?;
         let bias = objects[oi].bias;
@@ -1348,11 +1368,7 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                     // DT_INIT
                     let f = bias.wrapping_add(dynent.d_val as usize);
                     if f != 0 {
-                        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
-                            eprintln!("[native] init DT_INIT obj={oi} addr={f:#x}");
-                        }
-                        let fun: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
-                        unsafe { fun() };
+                        init_calls.push((oi, f));
                     }
                 }
                 if dynent.d_tag == 25 {
@@ -1371,54 +1387,145 @@ fn enter_inner(req: &NativeRequest) -> Result<()> {
                         if raw == 0 || raw == usize::MAX {
                             continue;
                         }
-                        let f = init_array_entry(bias, raw);
-                        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
-                            eprintln!("[native] init DT_INIT_ARRAY obj={oi} off={off} addr={f:#x}");
-                        }
-                        let fun: unsafe extern "C" fn() = unsafe { core::mem::transmute(f) };
-                        unsafe { fun() };
+                        init_calls.push((oi, init_array_entry(bias, raw)));
                     }
                 }
             }
         }
     }
-    unsafe {
-        let _ = libc::sigaction(libc::SIGSEGV, &old_segv, core::ptr::null_mut());
-    }
+    if debug {
+        for &(oi, f) in init_calls.iter() {
+            eprintln!(
+                "[native] init call obj={oi} path={} addr={f:#x}",
+                objects[oi].guest_path
+            );
+        }
     }
 
-    // ---- jump --------------------------------------------------------------
-    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] inits done, jumping"); }
     let main_obj = &objects[0];
     let entry = main_obj.bias.wrapping_add(main_obj.entry as usize);
-    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
-        eprintln!("[native] jumping to entry {entry:#x}, stack {stack:#x}");
-    }
-    // Stack layout from build_stack: [argc][argv.., NULL][envp.., NULL][auxv]
     let argv_ptr = stack + 8;
     let envp_ptr = stack + 8 + (argc + 1) * 8;
     // ld.so normally initializes libc's __environ before entering _start;
-    // we are the rtld, so do it here. Some glibc builds leave it at its
-    // BSS value until getenv() runs.
+    // we are the rtld, so do it here.
     unsafe {
         for o in objects.iter() {
             if let Ok(elf) = o.parse() {
                 for sym in elf.dynsyms.iter() {
-                    if sym.st_shndx != 0
-                        && elf.dynstrtab.get_at(sym.st_name) == Some("__environ")
-                    {
+                    if sym.st_shndx == 0 {
+                        continue;
+                    }
+                    let name = elf.dynstrtab.get_at(sym.st_name);
+                    if name == Some("__environ") || name == Some("environ") {
                         let addr = o.bias.wrapping_add(sym.st_value as usize);
                         *(addr as *mut usize) = envp_ptr;
-                        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() {
-                            eprintln!("[native] __environ={envp_ptr:#x} at {addr:#x}");
-                        }
                     }
                 }
             }
         }
     }
-    unsafe { jump_to(entry, stack, argc as i32, argv_ptr, envp_ptr) }
-    Ok(())
+    if debug {
+        let argc_on_stack = unsafe { *(stack as *const u64) };
+        let argv0 = unsafe { *(argv_ptr as *const u64) };
+        let env0 = unsafe { *(envp_ptr as *const u64) };
+        eprintln!("[native] stack argc={argc_on_stack} argv0={argv0:#x} env0={env0:#x}");
+        eprintln!("[native] __environ={envp_ptr:#x}");
+        eprintln!(
+            "[native] host trampoline={:p} fini={:p}",
+            rustoot_run_guest as *const (),
+            stub_dl_fini as *const ()
+        );
+        eprintln!("[native] inits done, jumping");
+        eprintln!("[native] jumping to entry {entry:#x}, stack {stack:#x}");
+    }
+
+    let init_funcs: Vec<usize> = init_calls.iter().map(|&(_, f)| f).collect();
+    let init_len = if skip_inits { 0 } else { init_funcs.len() };
+    let init_ptr = init_funcs.as_ptr();
+    let dtv_len = (n_tls + 2) * 16;
+    let dtv_raw = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            dtv_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if dtv_raw == libc::MAP_FAILED {
+        anyhow::bail!("native loader: dtv mmap failed");
+    }
+    let dtv_base = dtv_raw as usize;
+    let (templates_ptr, templates_len) =
+        unsafe { (TLS_TEMPLATES.as_ptr(), TLS_TEMPLATES.len()) };
+
+    // Point of no return: on aarch64 the inherited tpidr_el0 region
+    // overlaps the loader's own TLS.  From here only guest calls and raw
+    // syscalls are safe.
+    if let Some(start) = tls_fixed_addr {
+        let r = unsafe {
+            libc::mmap(
+                start as *mut libc::c_void,
+                tls_region_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if r == libc::MAP_FAILED {
+            unsafe { libc::_exit(127) };
+        }
+    }
+    unsafe {
+        for i in 0..templates_len {
+            let (off, filesz, src) = *templates_ptr.add(i);
+            if filesz > 0 {
+                core::ptr::copy_nonoverlapping(
+                    src as *const u8,
+                    (tp as isize + off) as *mut u8,
+                    filesz,
+                );
+            }
+        }
+    }
+    unsafe {
+        // dtv[-1] = length, dtv[0] = generation, dtv[1..] = modules.
+        *(dtv_base as *mut usize) = n_tls;
+        *((dtv_base + 8) as *mut usize) = 0;
+        *((dtv_base + 16) as *mut usize) = 0;
+        for o in objects.iter() {
+            if o.tls_index > 0 {
+                let slot = dtv_base + (o.tls_index + 1) * 16;
+                *(slot as *mut usize) = o.tls_block;
+                *((slot + 8) as *mut usize) = 0;
+            }
+        }
+        if cfg!(target_arch = "aarch64") {
+            // tcbhead_t { dtv_t *dtv; void *private; }
+            *(tp as *mut usize) = dtv_base + 16;
+            *((tp + 8) as *mut usize) = 0;
+        } else {
+            // tcbhead_t { void *tcb; dtv_t *dtv; void *self; int multiple_threads; }
+            *(tp as *mut usize) = tp;
+            *((tp + 8) as *mut usize) = dtv_base + 16;
+            *((tp + 16) as *mut usize) = tp;
+            *((tp + 24) as *mut u32) = 0;
+        }
+        TLS_DTV = dtv_base + 16;
+    }
+    let tp_arg = if cfg!(target_arch = "x86_64") && skip_tp { 0 } else { tp };
+    unsafe {
+        rustoot_run_guest(
+            init_ptr,
+            init_len,
+            entry,
+            stack,
+            stub_dl_fini as usize,
+            tp_arg,
+        )
+    }
 }
 
 fn build_stack(req: &NativeRequest, objects: &[Obj]) -> Result<usize> {

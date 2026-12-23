@@ -583,6 +583,20 @@ fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
                 iov_base: &mut regs as *mut Regs as *mut c_void,
                 iov_len: core::mem::size_of::<Regs>(),
             };
+            let mut si: libc::siginfo_t = unsafe { core::mem::zeroed() };
+            if unsafe {
+                libc::ptrace(
+                    libc::PTRACE_GETSIGINFO,
+                    pid,
+                    core::ptr::null_mut::<c_void>(),
+                    &mut si as *mut libc::siginfo_t as *mut c_void,
+                )
+            } == 0
+            {
+                let addr = unsafe { *((&si as *const libc::siginfo_t as *const u8).add(16) as *const usize) };
+                sup_log_hex("[trace] SIGSEGV addr=", addr as u64);
+                sup_log_hex("[trace] SIGSEGV code=", si.si_code as u64);
+            }
             if unsafe {
                 libc::ptrace(
                     libc::PTRACE_GETREGSET,
@@ -599,8 +613,26 @@ fn sup_wait_traced(main_guest: i32, debug: bool) -> i32 {
                 #[cfg(target_arch = "x86_64")]
                 {
                     sup_log_hex("[trace] SIGSEGV rbp=", regs.v[4]);
+                    sup_log_hex("[trace] SIGSEGV rbx=", regs.v[5]);
                     sup_log_hex("[trace] SIGSEGV r15=", regs.v[0]);
+                    sup_log_hex("[trace] SIGSEGV r14=", regs.v[1]);
+                    sup_log_hex("[trace] SIGSEGV r13=", regs.v[2]);
                     sup_log_hex("[trace] SIGSEGV r12=", regs.v[3]);
+                    sup_log_hex("[trace] SIGSEGV rsi=", regs.v[13]);
+                    sup_log_hex("[trace] SIGSEGV rdi=", regs.v[14]);
+                    sup_log_hex("[trace] SIGSEGV rdx=", regs.v[12]);
+                    sup_log_hex("[trace] SIGSEGV rax=", regs.v[10]);
+                    for (tag, addr_i) in [("ret", 19usize), ("envarr", 0usize), ("enventry", 4usize)] {
+                        let w = unsafe {
+                            libc::ptrace(
+                                libc::PTRACE_PEEKDATA,
+                                pid,
+                                regs.v[addr_i] as *mut c_void,
+                                core::ptr::null_mut::<c_void>(),
+                            )
+                        };
+                        sup_log_hex(&format!("[trace] {tag}="), w as u64);
+                    }
                 }
             }
         }
