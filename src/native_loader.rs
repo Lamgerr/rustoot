@@ -587,6 +587,10 @@ fn set_tp(tp: usize) {
 fn get_tp() -> usize {
     unsafe { rustoot_get_tp() }
 }
+#[cfg(not(target_arch = "aarch64"))]
+fn get_tp() -> usize {
+    0
+}
 
 #[cfg(target_arch = "aarch64")]
 extern "C" {
