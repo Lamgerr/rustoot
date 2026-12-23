@@ -1243,9 +1243,12 @@ fn build_stack(req: &NativeRequest, objects: &[Obj]) -> Result<usize> {
         anyhow::bail!("native loader: stack mmap failed");
     }
     let base = base as usize;
+    if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] stack base={base:#x}"); }
     unsafe {
         libc::mprotect(base as *mut libc::c_void, PAGE, libc::PROT_NONE);
         let mut sp = base + STACK_SIZE + PAGE;
+        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] stack initial sp={sp:#x}"); }
+        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] stack initial sp={sp:#x}"); }
         // Reserve AT_RANDOM bytes.
         let mut rnd = [0u8; 16];
         let rfd = libc::open(b"/dev/urandom\0".as_ptr() as *const std::ffi::c_char, libc::O_RDONLY);
@@ -1254,29 +1257,31 @@ fn build_stack(req: &NativeRequest, objects: &[Obj]) -> Result<usize> {
             let _ = n;
             libc::close(rfd);
         }
-        let mut put_bytes = |sp: &mut usize, bytes: &[u8]| -> usize {
+        let mut put_bytes = |sp: &mut usize, bytes: &[u8], tag: &str| -> usize {
             *sp -= bytes.len();
+            if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] stack put {tag} at {:#x} len={}", *sp, bytes.len()); }
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), *sp as *mut u8, bytes.len());
             *sp
         };
-        let mut put_str = |sp: &mut usize, s: &str| -> usize {
+        let mut put_str = |sp: &mut usize, s: &str, tag: &str| -> usize {
             let mut b = s.as_bytes().to_vec();
             b.push(0);
-            put_bytes(sp, &b)
+            put_bytes(sp, &b, tag)
         };
         sp &= !15usize;
-        let random_ptr = put_bytes(&mut sp, &rnd);
+        let random_ptr = put_bytes(&mut sp, &rnd, "random");
         sp &= !15usize;
-        let platform_ptr = put_str(&mut sp, "aarch64");
-        let execfn_ptr = put_str(&mut sp, &req.guest_prog);
+        let platform_ptr = put_str(&mut sp, "aarch64", "platform");
+        let execfn_ptr = put_str(&mut sp, &req.guest_prog, "execfn");
+        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] stack after strings sp={sp:#x}"); }
         let mut env_ptrs: Vec<usize> = Vec::new();
         for (k, v) in &req.env {
             let s = format!("{k}={v}");
-            env_ptrs.push(put_str(&mut sp, &s));
+            env_ptrs.push(put_str(&mut sp, &s, "env"));
         }
         let mut argv_ptrs: Vec<usize> = Vec::new();
         for a in &req.argv {
-            argv_ptrs.push(put_str(&mut sp, a));
+            argv_ptrs.push(put_str(&mut sp, a, "argv"));
         }
         // auxv
         let main_obj = &objects[0];
@@ -1313,6 +1318,7 @@ fn build_stack(req: &NativeRequest, objects: &[Obj]) -> Result<usize> {
             (0, 0),                                                       // AT_NULL
         ];
         let total_words = 1 + (argv_ptrs.len() + 1) + (env_ptrs.len() + 1) + aux.len() * 2;
+        if std::env::var_os("RUSTOOT_NATIVE_DEBUG").is_some() { eprintln!("[native] stack before auxv sp={sp:#x} total_words={total_words}"); }
         sp -= total_words * 8;
         sp &= !15usize;
         let mut p = sp;
