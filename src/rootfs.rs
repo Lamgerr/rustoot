@@ -50,7 +50,7 @@ fn apt_source_hosts(rootfs: &Path) -> Vec<String> {
     let mut hosts: Vec<String> = Vec::new();
     for f in files {
         let Ok(text) = std::fs::read_to_string(f) else { continue };
-        for token in text.split_whitespace() {
+        for token in text.lines().flat_map(|l| l.split('#').next().unwrap_or("").split_whitespace()) {
             let Some(pos) = token.find("://") else { continue };
             let rest = &token[pos + 3..];
             let Some(host) = rest.split('/').next() else { continue };
@@ -85,9 +85,17 @@ pub fn ensure_guest_apt_hosts(rootfs: &Path) {
         if already {
             continue;
         }
-        let Ok(addrs) = (host.as_str(), 80).to_socket_addrs() else { continue };
+        let addrs = match (host.as_str(), 80).to_socket_addrs() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("rustoot: cannot resolve apt host {host}: {e}");
+                continue;
+            }
+        };
         if let Some(ip) = addrs.map(|a| a.ip()).find(|ip| ip.is_ipv4()) {
             additions.push(format!("{ip} {host} # rustoot-dns"));
+        } else {
+            eprintln!("rustoot: no IPv4 address for apt host {host}");
         }
     }
     if additions.is_empty() {
@@ -111,6 +119,15 @@ pub fn ensure_runtime_layout(rootfs: &Path) {
         "var/log/apt",
     ] {
         let _ = std::fs::create_dir_all(rootfs.join(dir));
+    }
+    let conf = rootfs.join("etc/apt/apt.conf.d/99rustoot");
+    if let Ok(old) = std::fs::read_to_string(&conf) {
+        if old.contains("CompressionTypes::xz") {
+            let _ = std::fs::write(
+                &conf,
+                "APT::Cache-Start \"268435456\";\nAPT::Cache-Grow \"67108864\";\nAcquire::Retries \"3\";\n",
+            );
+        }
     }
     let status = rootfs.join("var/lib/dpkg/status");
     let old = rootfs.join("var/lib/dpkg/status-old");
@@ -371,18 +388,18 @@ fn seed_apt_conf(rootfs: &Path, actions: &mut Vec<String>) -> Result<()> {
     let dir = rootfs.join("etc/apt/apt.conf.d");
     std::fs::create_dir_all(&dir)?;
     let conf = dir.join("99rustoot");
-    if conf.exists() {
-        return Ok(());
-    }
     // Debian/Ubuntu package indexes no longer fit apt's 24 MiB default
     // mmap cache; without this `apt update` dies after downloading.
-    let mut text = String::from(
-        "APT::Cache-Start \"268435456\";\nAPT::Cache-Grow \"67108864\";\nAcquire::Retries \"3\";\n",
-    );
-    if !rootfs.join("usr/bin/xz").exists() {
-        text.push_str("Acquire::CompressionTypes::xz \"false\";\n");
+    let text = "APT::Cache-Start \"268435456\";\nAPT::Cache-Grow \"67108864\";\nAcquire::Retries \"3\";\n";
+    if conf.exists() {
+        let old = std::fs::read_to_string(&conf).unwrap_or_default();
+        if old.contains("CompressionTypes::xz") {
+            write_regular(&conf, text)?;
+            actions.push("updated /etc/apt/apt.conf.d/99rustoot".into());
+        }
+        return Ok(());
     }
-    write_regular(&conf, &text)?;
+    write_regular(&conf, text)?;
     actions.push("wrote /etc/apt/apt.conf.d/99rustoot".into());
     Ok(())
 }

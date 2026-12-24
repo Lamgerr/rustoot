@@ -1238,11 +1238,18 @@ pub unsafe extern "C" fn getaddrinfo(
         Some(ip) => ip,
         None => return libc::EAI_NONAME,
     };
-    let (socktype, protocol) = if hints.is_null() {
-        (libc::SOCK_STREAM, 0)
+    let (family, socktype, protocol) = if hints.is_null() {
+        (libc::AF_UNSPEC, libc::SOCK_STREAM, 0)
     } else {
-        ((*hints).ai_socktype, (*hints).ai_protocol)
+        ((*hints).ai_family, (*hints).ai_socktype, (*hints).ai_protocol)
     };
+    dbg(format_args!(
+        "getaddrinfo {name} -> {}.{}.{}.{} family={family} type={socktype} proto={protocol}",
+        ip[0], ip[1], ip[2], ip[3]
+    ));
+    if family != libc::AF_UNSPEC && family != libc::AF_INET {
+        return libc::EAI_NONAME;
+    }
     let ai = libc::calloc(1, core::mem::size_of::<libc::addrinfo>()) as *mut libc::addrinfo;
     let sa = libc::calloc(1, core::mem::size_of::<libc::sockaddr_in>()) as *mut libc::sockaddr_in;
     if ai.is_null() || sa.is_null() {
@@ -1258,6 +1265,13 @@ pub unsafe extern "C" fn getaddrinfo(
     (*ai).ai_protocol = protocol;
     (*ai).ai_addrlen = core::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
     (*ai).ai_addr = sa as *mut libc::sockaddr;
+    dbg(format_args!(
+        "getaddrinfo result ai={:p} addr={:p} addrlen={} port={:#x}",
+        ai as *mut c_void,
+        sa as *mut c_void,
+        (*ai).ai_addrlen,
+        (*sa).sin_port
+    ));
     *res = ai;
     0
 }
